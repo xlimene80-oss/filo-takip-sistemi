@@ -1,4 +1,5 @@
-import React, { useState } from 'react'
+import React, { useState, useRef } from 'react'
+import { QRCodeSVG } from 'qrcode.react'
 import { API_URL } from '../config'
 import { authFetch } from '../auth'
 
@@ -55,6 +56,12 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
   const [form, setForm] = useState(emptyForm)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
+
+  // Dual-Mode QR Modal State (Direct Pair vs Install + Pair)
+  const [qrVehicle, setQrVehicle] = useState(null)
+  const [qrMode, setQrMode] = useState('direct') // 'direct' | 'install'
+  const [copiedMsg, setCopiedMsg] = useState('')
+  const qrContainerRef = useRef(null)
 
   const safeVehicles = Array.isArray(vehicles) ? vehicles : []
   const filtered = safeVehicles.filter((v) => {
@@ -140,6 +147,116 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
       setError('Sunucuya bağlanılamadı.')
     } finally {
       setSaving(false)
+    }
+  }
+
+  const getQrUrl = (vehicle, mode) => {
+    if (!vehicle) return ''
+    const params = new URLSearchParams()
+    if (vehicle.plate) params.set('plate', vehicle.plate)
+    if (vehicle.id != null) params.set('vehicle_id', String(vehicle.id))
+    const path = mode === 'install' ? '/kurulum' : '/driver'
+    return `${window.location.origin}${path}?${params.toString()}`
+  }
+
+  const openQrModal = (vehicle) => {
+    setQrVehicle(vehicle)
+    setQrMode('direct')
+    setCopiedMsg('')
+  }
+
+  const handleDownloadQrPng = () => {
+    if (!qrVehicle || !qrContainerRef.current) return
+    const svgEl = qrContainerRef.current.querySelector('svg')
+    if (!svgEl) return
+
+    const svgData = new XMLSerializer().serializeToString(svgEl)
+    const svgBlob = new Blob([svgData], { type: 'image/svg+xml;charset=utf-8' })
+    const url = URL.createObjectURL(svgBlob)
+    const img = new Image()
+    img.onload = () => {
+      const canvas = document.createElement('canvas')
+      const size = 420
+      canvas.width = size
+      canvas.height = size + 70
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      ctx.drawImage(img, 30, 20, 360, 360)
+      ctx.fillStyle = '#0f172a'
+      ctx.font = 'bold 22px monospace'
+      ctx.textAlign = 'center'
+      ctx.fillText(qrVehicle.plate || '', size / 2, 415)
+      ctx.fillStyle = '#475569'
+      ctx.font = '14px sans-serif'
+      ctx.fillText(
+        qrMode === 'install' ? 'Uygulama Kurulum + Eşleştirme QR' : 'Doğrudan Araç Eşleştirme QR',
+        size / 2,
+        445
+      )
+      const link = document.createElement('a')
+      const safePlate = (qrVehicle.plate || 'arac').replace(/[^a-zA-Z0-9]/g, '_')
+      link.download = `qr-${safePlate}-${qrMode}.png`
+      link.href = canvas.toDataURL('image/png')
+      link.click()
+      URL.revokeObjectURL(url)
+    }
+    img.src = url
+  }
+
+  const handlePrintQr = () => {
+    if (!qrVehicle || !qrContainerRef.current) return
+    const svgEl = qrContainerRef.current.querySelector('svg')
+    if (!svgEl) return
+    const qrUrl = getQrUrl(qrVehicle, qrMode)
+    const modeTitle =
+      qrMode === 'install'
+        ? 'Yeni Şoför: Uygulama Kurulum + Araç Eşleştirme QR'
+        : 'Doğrudan Araç Eşleştirme QR (7/24 iBeacon)'
+
+    const printWin = window.open('', '_blank', 'width=480,height=640')
+    if (!printWin) return
+    printWin.document.write(`
+      <!doctype html>
+      <html lang="tr">
+        <head>
+          <meta charset="utf-8" />
+          <title>QR Etiket - ${qrVehicle.plate}</title>
+          <style>
+            body { font-family: system-ui, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: #fff; color: #0f172a; }
+            .card { border: 2px solid #0f172a; border-radius: 16px; padding: 28px; text-align: center; width: 320px; }
+            .brand { font-size: 12px; font-weight: 800; letter-spacing: 2px; color: #059669; margin-bottom: 6px; }
+            .plate { font-size: 28px; font-weight: 900; font-family: monospace; margin: 8px 0 4px; }
+            .sub { font-size: 13px; color: #475569; margin-bottom: 18px; }
+            .mode { font-size: 12px; font-weight: 700; background: #f1f5f9; padding: 6px 10px; border-radius: 8px; margin-top: 14px; }
+            .url { font-size: 10px; color: #64748b; word-break: break-all; margin-top: 8px; font-family: monospace; }
+          </style>
+        </head>
+        <body>
+          <div class="card">
+            <div class="brand">NIMBALYST FLEET</div>
+            <div class="plate">${qrVehicle.plate || '-'}</div>
+            <div class="sub">${qrVehicle.brand || ''} ${qrVehicle.model || ''}</div>
+            <div>${svgEl.outerHTML}</div>
+            <div class="mode">${modeTitle}</div>
+            <div class="url">${qrUrl}</div>
+          </div>
+          <script>window.onload = function () { window.print(); };</script>
+        </body>
+      </html>
+    `)
+    printWin.document.close()
+  }
+
+  const handleCopyQrUrl = async () => {
+    const qrUrl = getQrUrl(qrVehicle, qrMode)
+    if (!qrUrl) return
+    try {
+      await navigator.clipboard.writeText(qrUrl)
+      setCopiedMsg('Bağlantı kopyalandı!')
+      setTimeout(() => setCopiedMsg(''), 2500)
+    } catch {
+      setCopiedMsg(qrUrl)
     }
   }
 
@@ -294,6 +411,13 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                       <td className="px-4 py-3.5 text-right whitespace-nowrap space-x-2">
                         <button
                           type="button"
+                          onClick={() => openQrModal(v)}
+                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 transition-colors"
+                        >
+                          QR Kod
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => openEditModal(v)}
                           className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
                         >
@@ -315,6 +439,127 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
           </table>
         </div>
       </div>
+
+      {/* Dual-Mode Vehicle QR Code Modal (Direct Pairing + App Install & Pairing) */}
+      {qrVehicle && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-950 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/90">
+              <div>
+                <h3 className="font-bold text-white">Araç QR Kodu &amp; Kurulum Etiketi</h3>
+                <p className="text-xs text-slate-400 font-mono">
+                  {qrVehicle.plate} · {qrVehicle.brand} {qrVehicle.model}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQrVehicle(null)}
+                className="text-slate-400 hover:text-white text-xl leading-none"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {/* Dual QR Mode Selector */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 bg-slate-900 p-1.5 rounded-xl border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQrMode('direct')
+                    setCopiedMsg('')
+                  }}
+                  className={`py-2 px-2.5 rounded-lg text-xs font-bold transition-colors ${
+                    qrMode === 'direct'
+                      ? 'bg-emerald-600 text-white shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Doğrudan Araç Eşleştirme QR
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQrMode('install')
+                    setCopiedMsg('')
+                  }}
+                  className={`py-2 px-2.5 rounded-lg text-xs font-bold transition-colors ${
+                    qrMode === 'install'
+                      ? 'bg-sky-600 text-white shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Uygulama Kurulum + Eşleştirme QR
+                </button>
+              </div>
+
+              <p className="text-xs text-slate-400 text-center">
+                {qrMode === 'install'
+                  ? 'Yeni şoförler için: Telefonu Android/iOS olarak algılar, uygulama kurulumunu yönlendirir ve aracı otomatik eşleştirir.'
+                  : 'Uygulaması kurulu şoförler için: Doğrudan sürücü terminalini açıp bu araçla 7/24 iBeacon eşleştirmesi yapar.'}
+              </p>
+
+              {/* Printable QR Preview Card */}
+              <div
+                ref={qrContainerRef}
+                className="bg-white rounded-2xl p-5 flex flex-col items-center justify-center shadow-inner"
+              >
+                <QRCodeSVG
+                  value={getQrUrl(qrVehicle, qrMode)}
+                  size={200}
+                  bgColor="#ffffff"
+                  fgColor="#0f172a"
+                  level="M"
+                />
+                <div className="mt-3 text-slate-900 font-mono font-black text-lg">
+                  {qrVehicle.plate}
+                </div>
+                <div className="text-[11px] font-semibold text-slate-500">
+                  {qrMode === 'install'
+                    ? 'Uygulama Kurulum + Araç Eşleştirme'
+                    : 'Doğrudan Araç Eşleştirme'}
+                </div>
+              </div>
+
+              {/* URL Preview */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-[11px] font-mono text-slate-400 break-all">
+                {getQrUrl(qrVehicle, qrMode)}
+              </div>
+
+              {copiedMsg && (
+                <div className="text-center text-xs text-emerald-400 font-semibold">
+                  {copiedMsg}
+                </div>
+              )}
+
+              {/* Download / Print / Copy Actions */}
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadQrPng}
+                  className="py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors"
+                >
+                  PNG İndir
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePrintQr}
+                  className="py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition-colors"
+                >
+                  Yazdır
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyQrUrl}
+                  className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold transition-colors"
+                >
+                  Linki Kopyala
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add / Edit Modal */}
       {modalOpen && (

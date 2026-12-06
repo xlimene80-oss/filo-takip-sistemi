@@ -2,13 +2,15 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.jsx'
 import DriverApp from './DriverApp.jsx'
+import InstallPage from './InstallPage.jsx'
 import './index.css'
 
-// Basit routing: /driver path'i varsa DriverApp, yoksa ana App
-const isDriver = window.location.pathname.startsWith('/driver')
+const pathname = window.location.pathname
+const isInstall = pathname.startsWith('/kurulum') || pathname.startsWith('/install')
+const isDriver = pathname.startsWith('/driver')
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    {isDriver ? <DriverApp /> : <App />}
+    {isInstall ? <InstallPage /> : isDriver ? <DriverApp /> : <App />}
   </React.StrictMode>
 )
