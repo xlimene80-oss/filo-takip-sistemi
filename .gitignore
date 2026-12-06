@@ -1,0 +1,29 @@
+# Python virtual environments & bytecode
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Node & Frontend builds
+node_modules/
+frontend/dist/
+frontend/dist-ssr/
+
+# Local SQLite databases
+*.db
+*.db.*
+*.sqlite
+*.sqlite3
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

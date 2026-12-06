@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: filo-takip-backend
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: filo-takip-db
+          property: connectionString
+
+databases:
+  - name: filo-takip-db
+    databaseName: filo_takip
+    user: filo_takip_user
+    plan: free

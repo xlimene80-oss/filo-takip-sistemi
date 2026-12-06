@@ -1,0 +1,6 @@
+{
+  "appId": "com.filotakip.app",
+  "appName": "FiloTakip",
+  "bundledWebRuntime": false,
+  "plugins": {}
+}
