@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">FiloTakip</string>
-    <string name="title_activity_main">FiloTakip</string>
-    <string name="package_name">com.filotakip.app</string>
-    <string name="custom_url_scheme">com.filotakip.app</string>
+    <string name="app_name">Filo Takip Sürücü</string>
+    <string name="title_activity_main">Filo Takip Sürücü</string>
+    <string name="package_name">com.filotakip.driver</string>
+    <string name="custom_url_scheme">com.filotakip.driver</string>
 </resources>

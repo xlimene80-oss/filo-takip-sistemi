@@ -20,6 +20,7 @@ frontend/dist-ssr/
 .env
 .env.*
 !.env.example
+!.env.production
 
 # Logs & OS files
 *.log

@@ -1,6 +1,6 @@
 {
-  "appId": "com.filotakip.app",
-  "appName": "FiloTakip",
+  "appId": "com.filotakip.driver",
+  "appName": "Filo Takip Sürücü",
   "webDir": "dist",
   "bundledWebRuntime": false,
   "plugins": {

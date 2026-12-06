@@ -11,7 +11,7 @@ android {
     namespace = "com.filotakip.app"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.filotakip.app"
+        applicationId "com.filotakip.driver"
         minSdkVersion rootProject.ext.minSdkVersion
         versionCode 1
         versionName "1.0"
