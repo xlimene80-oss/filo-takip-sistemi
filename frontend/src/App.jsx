@@ -586,6 +586,25 @@ function App() {
           </div>
 
           <div className="flex items-center gap-2.5">
+            <a
+              href="/kurulum"
+              target="_blank"
+              rel="noreferrer"
+              title="Şoförler için Android APK / iOS kurulum sayfasını aç"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/50 text-sky-300 hover:text-white text-xs font-bold transition-colors"
+            >
+              <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth="2"
+                  d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H8a2 2 0 00-2 2v14a2 2 0 002 2z"
+                />
+              </svg>
+              <span className="hidden sm:inline">Mobil Uygulama / Kurulum</span>
+              <span className="sm:hidden">Kurulum</span>
+            </a>
+
             <button
               type="button"
               onClick={handleToggleSimulation}
