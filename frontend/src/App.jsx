@@ -73,6 +73,8 @@ function App() {
   const [activeTab, setActiveTab] = useState('live')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [wsConnected, setWsConnected] = useState(false)
+  const [simulationRunning, setSimulationRunning] = useState(false)
+  const [simulationBusy, setSimulationBusy] = useState(false)
 
   const [vehicles, setVehicles] = useState([])
   const [drivers, setDrivers] = useState([])
@@ -209,9 +211,48 @@ function App() {
     }
   }, [])
 
+  const fetchSimulationStatus = useCallback(async () => {
+    try {
+      const res = await authFetch(`${API_URL}/api/simulation/status`)
+      if (res.ok) {
+        const data = await res.json()
+        setSimulationRunning(Boolean(data?.running))
+      }
+    } catch {
+      // Quiet fallback
+    }
+  }, [])
+
+  const handleToggleSimulation = async () => {
+    if (simulationBusy) return
+    setSimulationBusy(true)
+    try {
+      const res = await authFetch(`${API_URL}/api/simulation/toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !simulationRunning }),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        setSimulationRunning(Boolean(data?.running))
+        await Promise.all([fetchVehicles(), fetchAlerts()])
+      }
+    } catch {
+      // Quiet fallback
+    } finally {
+      setSimulationBusy(false)
+    }
+  }
+
   const refreshAllManagementData = useCallback(async () => {
-    await Promise.all([fetchVehicles(), fetchDrivers(), fetchGeofences(), fetchAlerts()])
-  }, [fetchVehicles, fetchDrivers, fetchGeofences, fetchAlerts])
+    await Promise.all([
+      fetchVehicles(),
+      fetchDrivers(),
+      fetchGeofences(),
+      fetchAlerts(),
+      fetchSimulationStatus(),
+    ])
+  }, [fetchVehicles, fetchDrivers, fetchGeofences, fetchAlerts, fetchSimulationStatus])
 
   // Authenticated Dashboard Bootstrap + Token-Protected WebSocket Auto-Reconnect
   useEffect(() => {
@@ -545,7 +586,27 @@ function App() {
           </div>
 
           <div className="flex items-center gap-2.5">
-            <div className="hidden md:flex items-center gap-2 px-3 py-1 rounded-full bg-slate-900 border border-slate-800 text-xs">
+            <button
+              type="button"
+              onClick={handleToggleSimulation}
+              disabled={simulationBusy}
+              title="Sunum Modu: Araçları Gaziantep merkez ve Geofence bölgelerinde canlı hareket ettirir"
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all disabled:opacity-50 ${
+                simulationRunning
+                  ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
+                  : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-emerald-500/40 hover:text-white'
+              }`}
+            >
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  simulationRunning ? 'bg-emerald-400 animate-ping' : 'bg-slate-500'
+                }`}
+              />
+              <span className="hidden sm:inline">Canlı Simülasyon:</span>
+              <span>{simulationRunning ? 'Açık' : 'Kapalı'}</span>
+            </button>
+
+            <div className="hidden xl:flex items-center gap-2 px-3 py-1 rounded-full bg-slate-900 border border-slate-800 text-xs">
               <span
                 className={`w-2 h-2 rounded-full ${
                   wsConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'

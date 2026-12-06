@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 import json
 import math
 import os
+import random
 import asyncio
 from datetime import datetime, date, timedelta, timezone
 from typing import List, Optional
@@ -182,6 +183,10 @@ class DriverUpdate(BaseModel):
         if not cleaned:
             raise ValueError("Bu alan boş bırakılamaz.")
         return cleaned
+
+
+class SimulationToggleRequest(BaseModel):
+    enabled: Optional[bool] = None
 
 
 class GeofenceCreate(BaseModel):
@@ -535,8 +540,215 @@ async def monitor_heartbeats():
             db.close()
 
 
+# --- Live Demo Simulation Engine (Presentation Mode) ---
+
+SIMULATION_WAYPOINTS = [
+    (37.0775, 37.3900),  # Şehitkamil Depo Bölgesi (inside Geofence 1)
+    (37.0640, 37.3720),  # Şahinbey Merkez (outside)
+    (37.0950, 37.4150),  # İpekyolu Bulvarı (outside)
+    (37.1300, 37.5000),  # Organize Sanayi Bölgesi (inside Geofence 2)
+    (37.0550, 37.3950),  # Gaziantep Gar / Karataş (outside)
+    (37.0780, 37.3860),  # Şehitkamil Depo Giriş (inside Geofence 1)
+    (37.1150, 37.4600),  # OSB Bağlantı Yolu (outside)
+]
+
+simulation_task: Optional[asyncio.Task] = None
+simulation_running: bool = False
+simulation_targets: dict = {}
+simulation_tick_counter: int = 0
+
+
+def _move_geo_point(lat: float, lng: float, speed_kmh: float, heading_deg: float, dt_seconds: float):
+    earth_r = 6371000.0
+    distance_m = (speed_kmh * 1000.0 / 3600.0) * dt_seconds
+    heading_rad = math.radians(heading_deg)
+    new_lat = lat + (distance_m / earth_r) * math.cos(heading_rad) * (180.0 / math.pi)
+    cos_lat = max(0.1, math.cos(math.radians(lat)))
+    new_lng = lng + (distance_m / earth_r) * math.sin(heading_rad) * (180.0 / math.pi) / cos_lat
+    return new_lat, new_lng
+
+
+def step_simulation_once(db: Session, reset_alarms: bool = False) -> List[dict]:
+    """Advances all vehicles realistically around Gaziantep & geofences, recording history and geofence alerts."""
+    global simulation_tick_counter
+    simulation_tick_counter += 1
+
+    vehicles = (
+        db.query(Vehicle)
+        .options(joinedload(Vehicle.live_location))
+        .order_by(Vehicle.id.asc())
+        .all()
+    )
+    if not vehicles:
+        return []
+
+    geofences = db.query(Geofence).filter(Geofence.is_active == True).all()
+    geofence_data = []
+    for g in geofences:
+        coords = json.loads(g.coordinates)
+        poly = build_shapely_polygon(coords)
+        if poly is not None:
+            geofence_data.append({"id": g.id, "name": g.name, "polygon": poly})
+
+    now = datetime.utcnow()
+    pending_broadcasts = []
+
+    for idx, v in enumerate(vehicles):
+        loc = v.live_location
+        if not loc:
+            loc = LiveLocation(
+                vehicle_id=v.id,
+                latitude=37.0662 + (idx - 4) * 0.006,
+                longitude=37.3833 + ((idx % 3) - 1) * 0.008,
+                speed=42.0,
+                heading=float((idx * 45) % 360),
+                ignition=True,
+                accuracy=5.0,
+                is_mock=False,
+                last_updated=now,
+            )
+            db.add(loc)
+            v.live_location = loc
+
+        prev_point = (
+            Point(float(loc.longitude), float(loc.latitude))
+            if (loc.latitude is not None and loc.longitude is not None)
+            else None
+        )
+
+        # Pick or advance target waypoint so vehicles naturally cross geofences
+        target = simulation_targets.get(v.id)
+        if not target:
+            target = SIMULATION_WAYPOINTS[idx % len(SIMULATION_WAYPOINTS)]
+            simulation_targets[v.id] = target
+
+        dlat = target[0] - float(loc.latitude)
+        dlng = target[1] - float(loc.longitude)
+        dist_deg = math.hypot(dlat, dlng)
+        if dist_deg < 0.003:
+            next_idx = (SIMULATION_WAYPOINTS.index(target) + 1 + (idx % 2)) % len(SIMULATION_WAYPOINTS)
+            target = SIMULATION_WAYPOINTS[next_idx]
+            simulation_targets[v.id] = target
+            dlat = target[0] - float(loc.latitude)
+            dlng = target[1] - float(loc.longitude)
+
+        desired_heading = (math.degrees(math.atan2(dlng, dlat)) + 360.0) % 360.0
+
+        # Smooth active / idle transitions (never stuck in alarm during demo presentation)
+        if reset_alarms or v.status in ("alarm", "offline", "stopped"):
+            v.status = "idle" if idx % 4 == 3 else "active"
+        elif random.random() < 0.06:
+            v.status = "idle" if v.status == "active" else "active"
+
+        loc.ignition = True
+        loc.is_mock = False
+        loc.accuracy = round(random.uniform(3.2, 8.5), 1)
+
+        if v.status == "idle":
+            loc.speed = round(random.uniform(0.0, 3.8), 1)
+            loc.heading = desired_heading
+        else:
+            # Realistic urban/ring-road speeds (30 - 78 km/s, boosted step so smooth motion is clearly visible)
+            base_speed = float(loc.speed) if (loc.speed and loc.speed >= 25.0) else random.uniform(35.0, 62.0)
+            new_speed = max(28.0, min(78.0, base_speed + random.uniform(-4.0, 4.5)))
+            loc.speed = round(new_speed, 1)
+            loc.heading = round((desired_heading + random.uniform(-6.0, 6.0)) % 360.0, 1)
+            # Move with dt=12s visual equivalent per 2s tick so movement & geofence crossings are lively in demos
+            new_lat, new_lng = _move_geo_point(float(loc.latitude), float(loc.longitude), loc.speed, loc.heading, 12.0)
+            loc.latitude = max(36.98, min(37.18, new_lat))
+            loc.longitude = max(37.30, min(37.56, new_lng))
+
+        loc.last_updated = now
+
+        # Real Geofence transition check (enter/exit only — no spam)
+        new_point = Point(float(loc.longitude), float(loc.latitude))
+        for gf in geofence_data:
+            was_inside = bool(prev_point and gf["polygon"].contains(prev_point))
+            is_inside = gf["polygon"].contains(new_point)
+
+            if not was_inside and is_inside:
+                alert = create_alert_record(
+                    db=db,
+                    vehicle_id=v.id,
+                    plate=v.plate,
+                    alert_type="GEOFENCE_ENTER",
+                    severity="INFO",
+                    message=f"{v.plate} aracı '{gf['name']}' bölgesine giriş yaptı.",
+                )
+                pending_broadcasts.append({
+                    "type": "ALARM",
+                    "level": alert.severity,
+                    "alert_type": alert.alert_type,
+                    "title": "Bölgeye Giriş (Geofence)",
+                    "vehicle_id": v.id,
+                    "plate": v.plate,
+                    "geofence_name": gf["name"],
+                    "message": alert.message,
+                    "alert": serialize_alert(alert),
+                })
+            elif was_inside and not is_inside:
+                alert = create_alert_record(
+                    db=db,
+                    vehicle_id=v.id,
+                    plate=v.plate,
+                    alert_type="GEOFENCE_EXIT",
+                    severity="WARNING",
+                    message=f"{v.plate} aracı '{gf['name']}' bölgesinden çıkış yaptı.",
+                )
+                pending_broadcasts.append({
+                    "type": "ALARM",
+                    "level": alert.severity,
+                    "alert_type": alert.alert_type,
+                    "title": "Bölgeden Çıkış (Geofence)",
+                    "vehicle_id": v.id,
+                    "plate": v.plate,
+                    "geofence_name": gf["name"],
+                    "message": alert.message,
+                    "alert": serialize_alert(alert),
+                })
+
+        # Save history point every 2nd tick so History Replay & Reports populate smoothly without bloating DB
+        if simulation_tick_counter % 2 == 1:
+            db.add(
+                HistoryRoute(
+                    vehicle_id=v.id,
+                    latitude=loc.latitude,
+                    longitude=loc.longitude,
+                    speed=loc.speed,
+                    recorded_at=now,
+                )
+            )
+
+    db.commit()
+    return pending_broadcasts
+
+
+async def run_simulation_loop():
+    global simulation_running
+    try:
+        while simulation_running:
+            await asyncio.sleep(2)
+            if not simulation_running:
+                break
+            db = SessionLocal()
+            try:
+                broadcasts = step_simulation_once(db, reset_alarms=False)
+            except Exception as e:
+                db.rollback()
+                print(f"Simulation loop error: {e}")
+                broadcasts = []
+            finally:
+                db.close()
+
+            for payload in broadcasts:
+                await manager.broadcast(payload)
+    except asyncio.CancelledError:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global simulation_running, simulation_task
     init_db()
     seed_data()
     db = SessionLocal()
@@ -549,6 +761,13 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        simulation_running = False
+        if simulation_task and not simulation_task.done():
+            simulation_task.cancel()
+            try:
+                await simulation_task
+            except asyncio.CancelledError:
+                pass
         heartbeat_task.cancel()
         try:
             await heartbeat_task
@@ -925,6 +1144,48 @@ async def receive_location_batch(
         "geofence_checks": len(geofence_data),
         "alerts_created": len(pending_broadcasts),
     }
+
+
+# --- Live Demo Simulation API (JWT Protected) ---
+
+@app.get("/api/simulation/status")
+async def get_simulation_status(_: User = Depends(get_current_user)):
+    return {"running": bool(simulation_running)}
+
+
+@app.post("/api/simulation/toggle")
+async def toggle_simulation(
+    payload: Optional[SimulationToggleRequest] = None,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    global simulation_running, simulation_task
+    target_state = (
+        payload.enabled
+        if (payload is not None and payload.enabled is not None)
+        else (not simulation_running)
+    )
+
+    if target_state:
+        if not simulation_running:
+            simulation_running = True
+            # Run one immediate tick & clear stale demo alarms so UI lights up right away
+            broadcasts = step_simulation_once(db, reset_alarms=True)
+            for item in broadcasts:
+                await manager.broadcast(item)
+            if simulation_task is None or simulation_task.done():
+                simulation_task = asyncio.create_task(run_simulation_loop())
+        return {"running": True, "message": "Canlı demo simülasyonu başlatıldı."}
+    else:
+        simulation_running = False
+        if simulation_task and not simulation_task.done():
+            simulation_task.cancel()
+            try:
+                await simulation_task
+            except asyncio.CancelledError:
+                pass
+        simulation_task = None
+        return {"running": False, "message": "Canlı demo simülasyonu durduruldu."}
 
 
 # --- Alerts API (JWT Protected) ---

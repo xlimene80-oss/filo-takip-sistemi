@@ -20,3 +20,8 @@ body {
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
   background: #475569;
 }
+
+/* Keyless OpenStreetMap dark mode filter applied only to map tiles (preserves marker/popup colors) */
+.map-dark-tiles .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);
+}

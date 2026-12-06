@@ -386,7 +386,7 @@ const GeofencesManager = ({ geofences = [], onRefresh }) => {
       <div className="flex-1 relative bg-[#0f172a] min-h-[360px]">
         <div
           ref={mapContainerRef}
-          className={`w-full h-full z-0 ${isDrawing ? 'cursor-crosshair' : ''}`}
+          className={`w-full h-full z-0 map-dark-tiles ${isDrawing ? 'cursor-crosshair' : ''}`}
         />
         {isDrawing && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[1000] px-4 py-2 rounded-full bg-amber-500 text-slate-950 font-bold text-xs shadow-xl">

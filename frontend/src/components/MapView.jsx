@@ -5,13 +5,13 @@ import { API_URL } from '../config'
 import { authFetch } from '../auth'
 
 const TILE_CONFIGS = {
-  osm: {
+  dark: {
     url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
     attribution: '&copy; OpenStreetMap contributors',
   },
-  dark: {
-    url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-    attribution: '&copy; OpenStreetMap &copy; CARTO',
+  osm: {
+    url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attribution: '&copy; OpenStreetMap contributors',
   },
   satellite: {
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{x}/{y}',
@@ -404,7 +404,7 @@ const MapView = ({
     <div className="w-full h-full relative overflow-hidden bg-[#0f172a]">
       <div
         ref={mapContainerRef}
-        className={`w-full h-full z-0 ${isDrawing ? 'cursor-crosshair' : ''}`}
+        className={`w-full h-full z-0 ${tileStyle === 'dark' ? 'map-dark-tiles' : ''} ${isDrawing ? 'cursor-crosshair' : ''}`}
       />
 
       {/* Top-Left Toolbar: Map Style + Interactive New Geofence Tool */}
