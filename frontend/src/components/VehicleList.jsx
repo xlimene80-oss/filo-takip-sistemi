@@ -5,17 +5,20 @@ const VehicleList = ({ vehicles, filter, setFilter, onVehicleSelect }) => {
   const [searchTerm, setSearchTerm] = useState('')
   const [generatedQR, setGeneratedQR] = useState(null) // QR verisini sakla
 
+  const safeVehicles = Array.isArray(vehicles) ? vehicles : []
+
   // QR Kod Oluşturma
   useEffect(() => {
     // Seçili araç için QR verisi üret
-    const findVehicle = vehicles.find(v => v.status === 'active' || v.status === 'idle') || vehicles[0] || { plate: 'ABC-123' }
+    const findVehicle = safeVehicles.find(v => v?.status === 'active' || v?.status === 'idle') || safeVehicles[0] || { plate: 'ABC-123' }
     // Basit bir QR verisi: /driver?plate=XXXXX formatı
-    const qrData = `/driver?plate=${findVehicle.plate}`
+    const qrData = `/driver?plate=${findVehicle?.plate || 'ABC-123'}`
     setGeneratedQR(qrData)
   }, [vehicles])
 
-  const filteredVehicles = vehicles.filter(v => {
-    const matchesSearch = v.plate.toLowerCase().includes(searchTerm.toLowerCase()) ||
+  const filteredVehicles = safeVehicles.filter(v => {
+    if (!v) return false
+    const matchesSearch = (v.plate || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
                           (v.driver && v.driver.toLowerCase().includes(searchTerm.toLowerCase()))
 
     if (filter === 'all') return matchesSearch
@@ -101,8 +104,8 @@ const VehicleList = ({ vehicles, filter, setFilter, onVehicleSelect }) => {
             className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-slate-100 font-mono text-sm focus:outline-none focus:border-emerald-500"
           >
             <option value="">Araç Seçiniz...</option>
-            {vehicles.map(v => (
-              <option key={v.id} value={v.plate}>{v.plate}</option>
+            {safeVehicles.map(v => (
+              <option key={v.id} value={v.plate || ''}>{v.plate || '-'}</option>
             ))}
           </select>
 
@@ -111,9 +114,8 @@ const VehicleList = ({ vehicles, filter, setFilter, onVehicleSelect }) => {
               <span className="font-semibold text-slate-100 uppercase text-xs mb-1">QR KOD</span>
               <div className="flex justify-center mb-2">
                 <QRCodeSVG
-                  data={generatedQR}
-                  width={128}
-                  height={128}
+                  value={generatedQR}
+                  size={128}
                   bgColor="#ffffff"
                   fgColor="#000000"
                 />
@@ -177,7 +179,7 @@ const VehicleList = ({ vehicles, filter, setFilter, onVehicleSelect }) => {
                     <svg className="w-3.5 h-3.5 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
                     </svg>
-                    <span className="font-semibold text-slate-200">{v.speed.toFixed(1)} km/s</span>
+                    <span className="font-semibold text-slate-200">{Number(v.speed || 0).toFixed(1)} km/s</span>
                   </div>
                   <div className="text-slate-500 text-[11px]">
                     Kontak: <span className={v.ignition ? 'text-emerald-400 font-medium' : 'text-rose-400 font-medium'}>{v.ignition ? 'Açık' : 'Kapalı'}</span>

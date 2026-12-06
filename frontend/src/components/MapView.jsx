@@ -59,7 +59,16 @@ const MapView = ({ vehicles, filter }) => {
     const map = mapInstanceRef.current
     if (!map) return
 
-    const filteredVehicles = vehicles.filter(v => {
+    const safeVehicles = Array.isArray(vehicles) ? vehicles : []
+    const filteredVehicles = safeVehicles.filter(v => {
+      if (!v) return false
+      const hasValidCoords =
+        v.latitude != null &&
+        v.longitude != null &&
+        Number.isFinite(Number(v.latitude)) &&
+        Number.isFinite(Number(v.longitude))
+      if (!hasValidCoords) return false
+
       if (filter === 'all') return true
       if (filter === 'active') return v.status === 'active'
       if (filter === 'idle') return v.status === 'idle'
@@ -115,29 +124,34 @@ const MapView = ({ vehicles, filter }) => {
         popupAnchor: [0, -20]
       })
 
+      const lat = Number(v.latitude)
+      const lng = Number(v.longitude)
+      const safeSpeed = Number(v.speed || 0).toFixed(1)
+      const safeAccuracy = Number(v.accuracy || 0).toFixed(1)
+
       const popupContent = `
         <div style="font-family: sans-serif; color: #1e293b; min-width: 180px; filter: invert(100%) hue-rotate(180deg);">
           <div style="font-weight: bold; font-size: 14px; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; margin-bottom: 6px; display: flex; justify-content: space-between;">
-            <span>${v.plate}</span>
-            <span style="color: ${color}; text-transform: uppercase; font-size: 11px;">${v.status}</span>
+            <span>${v.plate || '-'}</span>
+            <span style="color: ${color}; text-transform: uppercase; font-size: 11px;">${v.status || 'offline'}</span>
           </div>
           <div style="font-size: 12px; line-height: 1.5;">
             <div><b>Sürücü:</b> ${v.driver || 'Atanmadı'}</div>
-            <div><b>Marka/Model:</b> ${v.brand} ${v.model} (${v.year})</div>
-            <div><b>Hız:</b> <span style="font-size: 14px; font-weight: bold; color: #0284c7;">${v.speed.toFixed(1)} km/s</span></div>
+            <div><b>Marka/Model:</b> ${v.brand || ''} ${v.model || ''} (${v.year || '-'})</div>
+            <div><b>Hız:</b> <span style="font-size: 14px; font-weight: bold; color: #0284c7;">${safeSpeed} km/s</span></div>
             <div><b>Kontak:</b> ${v.ignition ? 'Açık' : 'Kapalı'}</div>
-            <div><b>Hata Payı:</b> ${v.accuracy?.toFixed(1) || 0} m</div>
+            <div><b>Hata Payı:</b> ${safeAccuracy} m</div>
           </div>
         </div>
       `
 
       if (markersRef.current[v.id]) {
         const marker = markersRef.current[v.id]
-        marker.setLatLng([v.latitude, v.longitude])
+        marker.setLatLng([lat, lng])
         marker.setIcon(svgIcon)
-        marker.getPopup().setContent(popupContent)
+        marker.getPopup()?.setContent(popupContent)
       } else {
-        const marker = L.marker([v.latitude, v.longitude], { icon: svgIcon }).addTo(map)
+        const marker = L.marker([lat, lng], { icon: svgIcon }).addTo(map)
         marker.bindPopup(popupContent)
         markersRef.current[v.id] = marker
       }

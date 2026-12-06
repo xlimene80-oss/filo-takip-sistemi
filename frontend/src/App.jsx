@@ -13,47 +13,86 @@ function App() {
   const [vehicleHistory, setVehicleHistory] = useState([])
 
   useEffect(() => {
+    let isUnmounted = false
+    let ws = null
+    let reconnectTimer = null
+    const RECONNECT_DELAY_MS = 4000
+
     // Initial fetch of vehicles
     fetch(`${API_URL}/api/vehicles`)
-      .then(res => res.json())
+      .then(res => (res.ok ? res.json() : []))
       .then(data => {
-        setVehicles(data)
-      })
-      .catch(err => console.error('Error fetching vehicles:', err))
-
-    // Connect to WebSocket for live updates
-    const ws = new WebSocket(`${WS_URL}/ws/tracking`)
-
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data)
-        if (data.type === 'fleet_update' && data.vehicles) {
-          setVehicles(data.vehicles)
+        if (!isUnmounted && Array.isArray(data)) {
+          setVehicles(data)
         }
-      } catch (err) {
-        console.error('WS parse error:', err)
+      })
+      .catch(() => {})
+
+    // Connect to WebSocket with quiet automatic reconnect (for Render cold starts)
+    const connectWebSocket = () => {
+      if (isUnmounted) return
+
+      try {
+        ws = new WebSocket(`${WS_URL}/ws/tracking`)
+      } catch {
+        reconnectTimer = setTimeout(connectWebSocket, RECONNECT_DELAY_MS)
+        return
+      }
+
+      ws.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data)
+          if (!isUnmounted && data?.type === 'fleet_update' && Array.isArray(data.vehicles)) {
+            setVehicles(data.vehicles)
+          }
+        } catch {
+          // Ignore malformed frames
+        }
+      }
+
+      ws.onerror = () => {
+        // Close quietly so onclose schedules reconnect without spamming console errors
+        try {
+          ws?.close()
+        } catch {
+          // Ignore close errors
+        }
+      }
+
+      ws.onclose = () => {
+        if (!isUnmounted) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = setTimeout(connectWebSocket, RECONNECT_DELAY_MS)
+        }
       }
     }
 
-    ws.onerror = (error) => {
-      console.error('WS error:', error)
-    }
+    connectWebSocket()
 
     return () => {
-      ws.close()
+      isUnmounted = true
+      clearTimeout(reconnectTimer)
+      if (ws) {
+        ws.onopen = null
+        ws.onmessage = null
+        ws.onerror = null
+        ws.onclose = null
+        ws.close()
+      }
     }
   }, [])
 
   // Fetch history when vehicle selection changes
   useEffect(() => {
     if (selectedVehicle) {
-      const vehicleId = typeof selectedVehicle === 'object' ? selectedVehicle.id : selectedVehicle
+      const vehicleId = typeof selectedVehicle === 'object' ? selectedVehicle?.id : selectedVehicle
+      if (vehicleId == null) return
       fetch(`${API_URL}/api/vehicles/${vehicleId}/history`)
-        .then(res => res.json())
+        .then(res => (res.ok ? res.json() : []))
         .then(data => {
-          setVehicleHistory(data)
+          setVehicleHistory(Array.isArray(data) ? data : [])
         })
-        .catch(err => console.error('Error fetching vehicle history:', err))
+        .catch(() => setVehicleHistory([]))
     }
   }, [selectedVehicle])
 

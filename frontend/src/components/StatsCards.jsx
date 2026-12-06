@@ -14,9 +14,13 @@ const StatsCards = () => {
   useEffect(() => {
     const fetchStats = () => {
       fetch(`${API_URL}/api/stats`)
-        .then(res => res.json())
-        .then(data => setStats(data))
-        .catch(err => console.error('Stats fetch error:', err))
+        .then(res => (res.ok ? res.json() : null))
+        .then(data => {
+          if (data && typeof data === 'object') {
+            setStats(prev => ({ ...prev, ...data }))
+          }
+        })
+        .catch(() => {})
     }
     fetchStats()
     const interval = setInterval(fetchStats, 5000)
@@ -24,12 +28,12 @@ const StatsCards = () => {
   }, [])
 
   const cards = [
-    { label: 'Toplam', value: stats.total_vehicles, color: 'text-white' },
-    { label: 'Aktif', value: stats.active_count, color: 'text-emerald-400' },
-    { label: 'Rölanti', value: stats.idle_count, color: 'text-amber-400' },
-    { label: 'Alarm', value: stats.alarm_count, color: 'text-red-400' },
-    { label: 'Duran', value: stats.offline_count, color: 'text-slate-400' },
-    { label: 'Avg. Hız', value: `${stats.average_speed} km/s`, color: 'text-blue-400' },
+    { label: 'Toplam', value: stats.total_vehicles ?? 0, color: 'text-white' },
+    { label: 'Aktif', value: stats.active_count ?? 0, color: 'text-emerald-400' },
+    { label: 'Rölanti', value: stats.idle_count ?? 0, color: 'text-amber-400' },
+    { label: 'Alarm', value: stats.alarm_count ?? 0, color: 'text-red-400' },
+    { label: 'Duran', value: stats.offline_count ?? 0, color: 'text-slate-400' },
+    { label: 'Avg. Hız', value: `${Number(stats.average_speed || 0).toFixed(1)} km/s`, color: 'text-blue-400' },
   ]
 
   return (

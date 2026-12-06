@@ -77,18 +77,19 @@ const DriverApp = () => {
 
     // Fetch vehicles list for selection
     fetch(`${API_URL}/api/vehicles`)
-      .then(res => res.json())
+      .then(res => (res.ok ? res.json() : []))
       .then(data => {
-        setVehicles(data)
+        const list = Array.isArray(data) ? data : []
+        setVehicles(list)
         if (plateParam) {
-          const found = data.find(v => v.plate === plateParam)
+          const found = list.find(v => v?.plate === plateParam)
           if (found) setVehicleId(found.id)
-        } else if (data.length > 0) {
-          setVehicleId(data[0].id)
-          setSelectedPlate(data[0].plate)
+        } else if (list.length > 0) {
+          setVehicleId(list[0].id)
+          setSelectedPlate(list[0].plate || '')
         }
       })
-      .catch(err => console.error(err))
+      .catch(() => {})
 
     // Online / Offline Listeners
     const handleOnline = () => {
@@ -370,15 +371,15 @@ const DriverApp = () => {
             disabled={isShiftActive}
             className="w-full bg-slate-950 border border-slate-700 rounded-xl p-3 text-emerald-400 font-mono text-lg font-bold focus:outline-none focus:border-emerald-500"
           >
-            {vehicles.map(v => (
-              <option key={v.id} value={v.id}>{v.plate} - {v.brand} {v.model}</option>
+            {(Array.isArray(vehicles) ? vehicles : []).map(v => (
+              <option key={v.id} value={v.id}>{v.plate || '-'} - {v.brand || ''} {v.model || ''}</option>
             ))}
           </select>
         </div>
 
         {/* Speedometer & Telemetry */}
         <div className="flex flex-col items-center justify-center bg-slate-950 rounded-full w-48 h-48 border-4 border-slate-800 shadow-inner relative">
-          <span className="text-4xl font-extrabold text-slate-100 font-mono">{speed.toFixed(0)}</span>
+          <span className="text-4xl font-extrabold text-slate-100 font-mono">{Number(speed || 0).toFixed(0)}</span>
           <span className="text-xs text-slate-400 font-bold mt-1">KM / S</span>
           {isShiftActive && (
             <span className="absolute bottom-4 text-[10px] text-emerald-400 font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30">
@@ -414,7 +415,7 @@ const DriverApp = () => {
 
       {/* Footer Info */}
       <div className="text-center text-[11px] text-slate-500">
-        Wake Lock: {wakeLock ? 'Aktif 🔒' : 'Devre Dışı 🔓'} | Mode: {usingCapacitor ? 'Capacitor Native' : 'HTML5 Web'} | Speed: {speed.toFixed(0)}km/h Adaptif: 5s/60s
+        Wake Lock: {wakeLock ? 'Aktif 🔒' : 'Devre Dışı 🔓'} | Mode: {usingCapacitor ? 'Capacitor Native' : 'HTML5 Web'} | Speed: {Number(speed || 0).toFixed(0)}km/h Adaptif: 5s/60s
       </div>
     </div>
   )

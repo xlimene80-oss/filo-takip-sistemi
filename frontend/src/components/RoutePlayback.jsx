@@ -14,9 +14,20 @@ const RoutePlayback = ({ vehicleId, history }) => {
   const [pointRefs, setPointRefs] = useState([])
   const markerRef = useRef(null)
 
+  const safeHistory = Array.isArray(history)
+    ? history.filter(
+        h =>
+          h &&
+          h.latitude != null &&
+          h.longitude != null &&
+          Number.isFinite(Number(h.latitude)) &&
+          Number.isFinite(Number(h.longitude))
+      )
+    : []
+
   // Calculate total distance and stats
   useEffect(() => {
-    if (history.length < 2) {
+    if (safeHistory.length < 2) {
       setTotalDistance(0)
       setMaxSpeed(0)
       setIdleTime(0)
@@ -27,45 +38,47 @@ const RoutePlayback = ({ vehicleId, history }) => {
     let maxSpeedVal = 0
     let idleTimeMs = 0
 
-    for (let i = 1; i < history.length; i++) {
-      const prev = history[i - 1]
-      const curr = history[i]
+    for (let i = 1; i < safeHistory.length; i++) {
+      const prev = safeHistory[i - 1]
+      const curr = safeHistory[i]
 
       // Distance calculation (Haversine approximation)
       const R = 6371 // Earth radius in km
-      const lat1 = prev.latitude * Math.PI / 180
-      const lat2 = curr.latitude * Math.PI / 180
-      const dLat = (curr.latitude - prev.latitude) * Math.PI / 180
-      const dLng = (curr.longitude - prev.longitude) * Math.PI / 180
+      const lat1 = Number(prev.latitude) * Math.PI / 180
+      const lat2 = Number(curr.latitude) * Math.PI / 180
+      const dLat = (Number(curr.latitude) - Number(prev.latitude)) * Math.PI / 180
+      const dLng = (Number(curr.longitude) - Number(prev.longitude)) * Math.PI / 180
 
       const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2
-      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))
       const dist = R * c // km
-      totalDist += dist
+      if (Number.isFinite(dist)) totalDist += dist
 
-      if (curr.speed > maxSpeedVal) {
-        maxSpeedVal = curr.speed
+      const currSpeed = Number(curr.speed || 0)
+      const prevSpeed = Number(prev.speed || 0)
+      if (currSpeed > maxSpeedVal) {
+        maxSpeedVal = currSpeed
       }
 
       // Idle detection: speed < 5 km/h for consecutive points
-      if (curr.speed < 5 && prev.speed < 5) {
+      if (currSpeed < 5 && prevSpeed < 5 && curr.recorded_at && prev.recorded_at) {
         // Estimate time difference
         const timeDiff = new Date(curr.recorded_at).getTime() - new Date(prev.recorded_at).getTime()
-        if (timeDiff > 0) {
+        if (Number.isFinite(timeDiff) && timeDiff > 0) {
           idleTimeMs += timeDiff
         }
       }
     }
 
-    setTotalDistance(parseFloat(totalDist.toFixed(2)))
-    setMaxSpeed(parseInt(maxSpeedVal, 10))
+    setTotalDistance(parseFloat(Number(totalDist || 0).toFixed(2)))
+    setMaxSpeed(parseInt(Number(maxSpeedVal || 0), 10))
     // Idle time in minutes
     setIdleTime(Math.round(idleTimeMs / 60000))
   }, [history])
 
   // Add all route points to map
   useEffect(() => {
-    if (!mapRef || history.length < 2) return
+    if (!mapRef || safeHistory.length < 2) return
 
     // Clear existing polyline and markers
     if (mapRef.current) {
@@ -78,7 +91,7 @@ const RoutePlayback = ({ vehicleId, history }) => {
     }
 
     // Create polyline from all history points
-    const coords = history.map(h => [h.latitude, h.longitude])
+    const coords = safeHistory.map(h => [Number(h.latitude), Number(h.longitude)])
     const polyline = L.polyline(coords, {
       color: '#10b981',
       weight: 4,
@@ -150,7 +163,7 @@ const RoutePlayback = ({ vehicleId, history }) => {
     return () => clearTimeout(timeout)
   }, [isPlaying, currentIndex, speedMultiplier, history.length])
 
-  if (history.length === 0) {
+  if (safeHistory.length === 0) {
     return null
   }
 
@@ -195,15 +208,15 @@ const RoutePlayback = ({ vehicleId, history }) => {
       {/* Summary Card */}
       <div className="grid grid-cols-2 gap-3 text-xs text-slate-400 mt-3">
         <div>
-          <div className="font-bold">{totalDistance} km</div>
+          <div className="font-bold">{Number(totalDistance || 0).toFixed(2)} km</div>
           <div>Toplam Mesafe</div>
         </div>
         <div>
-          <div className="font-bold">{maxSpeed} km/h</div>
+          <div className="font-bold">{Number(maxSpeed || 0).toFixed(0)} km/h</div>
           <div>Maks Hız</div>
         </div>
         <div>
-          <div className="font-bold">{idleTime} dk</div>
+          <div className="font-bold">{Number(idleTime || 0)} dk</div>
           <div>Rölanti</div>
         </div>
       </div>

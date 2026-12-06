@@ -20,7 +20,13 @@ models.Base.metadata.create_all(bind=engine)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    seed_data()
+    models.Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    try:
+        if db.query(Vehicle).count() == 0:
+            seed_data()
+    finally:
+        db.close()
     heartbeat_task = asyncio.create_task(monitor_heartbeats())
     try:
         yield
@@ -36,7 +42,13 @@ app = FastAPI(title="Filo Takip Sistemi API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:5173",
+        "https://vercel.app",
+    ],
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -87,24 +99,23 @@ def get_fleet_data_sync(db: Session):
     for v in vehicles:
         loc = db.query(LiveLocation).filter(LiveLocation.vehicle_id == v.id).first()
         driver = db.query(Driver).filter(Driver.vehicle_id == v.id).first()
-        if loc:
-            result.append({
-                "id": v.id,
-                "plate": v.plate,
-                "brand": v.brand,
-                "model": v.model,
-                "year": v.year,
-                "status": v.status,
-                "latitude": loc.latitude,
-                "longitude": loc.longitude,
-                "speed": loc.speed,
-                "heading": loc.heading,
-                "ignition": loc.ignition,
-                "accuracy": loc.accuracy,
-                "is_mock": loc.is_mock,
-                "last_updated": loc.last_updated.isoformat() if loc.last_updated else None,
-                "driver": driver.full_name if driver else None
-            })
+        result.append({
+            "id": v.id,
+            "plate": v.plate,
+            "brand": v.brand,
+            "model": v.model,
+            "year": v.year,
+            "status": v.status,
+            "latitude": loc.latitude if loc else None,
+            "longitude": loc.longitude if loc else None,
+            "speed": loc.speed if (loc and loc.speed is not None) else 0.0,
+            "heading": loc.heading if (loc and loc.heading is not None) else 0.0,
+            "ignition": loc.ignition if loc else False,
+            "accuracy": loc.accuracy if (loc and loc.accuracy is not None) else 0.0,
+            "is_mock": loc.is_mock if loc else False,
+            "last_updated": loc.last_updated.isoformat() if (loc and loc.last_updated) else None,
+            "driver": driver.full_name if driver else None
+        })
     return result
 
 def get_geofences_sync(db: Session):
@@ -315,8 +326,7 @@ async def health_check():
 
 @app.get("/api/vehicles")
 async def get_vehicles(db: Session = Depends(get_db)):
-    vehicles = db.query(Vehicle).all()
-    return vehicles
+    return get_fleet_data_sync(db)
 
 @app.get("/api/vehicles/{vehicle_id}")
 async def get_vehicle(vehicle_id: int, db: Session = Depends(get_db)):
@@ -368,7 +378,7 @@ async def get_stats(db: Session = Depends(get_db)):
     offline = db.query(Vehicle).filter(Vehicle.status == "stopped").count() # stopped as offline in stats
 
     locations = db.query(LiveLocation).all()
-    avg_speed = sum(l.speed for l in locations) / len(locations) if locations else 0
+    avg_speed = sum((l.speed or 0.0) for l in locations) / len(locations) if locations else 0.0
 
     return {
         "total_vehicles": total,
