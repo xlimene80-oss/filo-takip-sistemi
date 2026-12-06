@@ -14,7 +14,18 @@ from typing import List, Optional
 
 from shapely.geometry import Point, Polygon
 from db import SessionLocal, engine, init_db
-from models import Vehicle, LiveLocation, Driver, Geofence, User, HistoryRoute, Alert
+from models import (
+    Vehicle,
+    LiveLocation,
+    Driver,
+    Geofence,
+    User,
+    HistoryRoute,
+    Alert,
+    DrivingEvent,
+    AlertSettings,
+)
+from notifications import is_smtp_configured, schedule_alert_email
 from seed import seed_data, ensure_default_users
 from security import (
     JWT_EXPIRE_SECONDS,
@@ -222,6 +233,13 @@ class SimulationToggleRequest(BaseModel):
     enabled: Optional[bool] = None
 
 
+class AlertSettingsUpdate(BaseModel):
+    default_speed_limit: Optional[float] = Field(default=None, ge=10.0, le=300.0)
+    alert_email_to: Optional[str] = Field(default=None, max_length=255)
+    whatsapp_manager_phone: Optional[str] = Field(default=None, max_length=32)
+    apply_speed_limit_to_all: bool = False
+
+
 class GeofenceCreate(BaseModel):
     name: str = Field(..., min_length=2, max_length=120)
     coordinates: List[List[float]] = Field(..., min_length=3)
@@ -395,6 +413,135 @@ def accumulate_odometer(
         vehicle.total_odometer_km = round(float(vehicle.total_odometer_km or 0.0) + delta_km, 3)
         return delta_km
     return 0.0
+
+
+def get_or_create_alert_settings(db: Session) -> AlertSettings:
+    settings = db.query(AlertSettings).order_by(AlertSettings.id.asc()).first()
+    if not settings:
+        settings = AlertSettings(
+            default_speed_limit=110.0,
+            alert_email_to=os.getenv("ALERT_EMAIL_TO", "").strip() or None,
+            whatsapp_manager_phone=None,
+        )
+        db.add(settings)
+        db.commit()
+        db.refresh(settings)
+    return settings
+
+
+def evaluate_driving_events(
+    db: Session,
+    vehicle: Vehicle,
+    prev_speed: Optional[float],
+    prev_time: Optional[datetime],
+    new_speed: float,
+    new_time: datetime,
+    lat: Optional[float],
+    lng: Optional[float],
+    ignition: bool = True,
+    settings: Optional[AlertSettings] = None,
+) -> List[DrivingEvent]:
+    """
+    Analyzes sequential GPS pings (Δv / Δt) and speed limits to record DrivingEvent entries:
+    - SPEEDING: new_speed > effective speed limit (default 110 km/h)
+    - HARSH_BRAKE: sudden speed drop > 15 km/h per second
+    - HARSH_ACCEL: sudden speed increase > 12 km/h per second
+    - IDLE_LONG: ignition on & speed < 3 km/h for >= 5 minutes
+    """
+    created: List[DrivingEvent] = []
+    driver_name = vehicle.driver.full_name if vehicle.driver else None
+    default_limit = float(settings.default_speed_limit) if (settings and settings.default_speed_limit) else 110.0
+    speed_limit = float(vehicle.speed_limit) if vehicle.speed_limit is not None else default_limit
+
+    if new_speed > speed_limit:
+        ev = DrivingEvent(
+            vehicle_id=vehicle.id,
+            driver_name=driver_name,
+            event_type="SPEEDING",
+            speed_kmh=round(float(new_speed), 1),
+            lat=lat,
+            lng=lng,
+            created_at=new_time,
+        )
+        db.add(ev)
+        created.append(ev)
+        maps_url = f"https://www.google.com/maps?q={lat},{lng}" if (lat is not None and lng is not None) else "-"
+        schedule_alert_email(
+            subject=f"[KRİTİK HIZ İHLALİ] {vehicle.plate} ({new_speed:.1f} km/s)",
+            body=(
+                f"Araç Plakası: {vehicle.plate}\n"
+                f"Sürücü: {driver_name or 'Atanmadı'}\n"
+                f"Hız: {new_speed:.1f} km/s (Limit: {speed_limit:.0f} km/s)\n"
+                f"Zaman (UTC): {new_time.isoformat()}\n"
+                f"Konum: {maps_url}\n"
+            ),
+            recipient_override=settings.alert_email_to if settings else None,
+        )
+
+    if prev_speed is not None and prev_time is not None:
+        dt_sec = (new_time - prev_time).total_seconds()
+        if 0.5 <= dt_sec <= 60.0:
+            dv_per_sec = (float(new_speed) - float(prev_speed)) / dt_sec
+            if dv_per_sec <= -15.0:
+                ev = DrivingEvent(
+                    vehicle_id=vehicle.id,
+                    driver_name=driver_name,
+                    event_type="HARSH_BRAKE",
+                    speed_kmh=round(float(new_speed), 1),
+                    lat=lat,
+                    lng=lng,
+                    created_at=new_time,
+                )
+                db.add(ev)
+                created.append(ev)
+            elif dv_per_sec >= 12.0:
+                ev = DrivingEvent(
+                    vehicle_id=vehicle.id,
+                    driver_name=driver_name,
+                    event_type="HARSH_ACCEL",
+                    speed_kmh=round(float(new_speed), 1),
+                    lat=lat,
+                    lng=lng,
+                    created_at=new_time,
+                )
+                db.add(ev)
+                created.append(ev)
+        elif ignition and float(new_speed) < 3.0 and float(prev_speed) < 3.0 and dt_sec >= 300.0:
+            ev = DrivingEvent(
+                vehicle_id=vehicle.id,
+                driver_name=driver_name,
+                event_type="IDLE_LONG",
+                speed_kmh=round(float(new_speed), 1),
+                lat=lat,
+                lng=lng,
+                created_at=new_time,
+            )
+            db.add(ev)
+            created.append(ev)
+
+    return created
+
+
+def notify_vehicle_policy_email_if_urgent(vehicle: Vehicle, settings: Optional[AlertSettings] = None):
+    insp_status, insp_days = compute_document_status(vehicle.inspection_expiry_date or vehicle.inspection_date)
+    ins_status, ins_days = compute_document_status(vehicle.insurance_expiry_date or vehicle.insurance_date)
+    maint_status, maint_rem = compute_maintenance_status(vehicle.total_odometer_km or 0.0, vehicle.next_maintenance_km)
+    warnings = []
+    if ins_status in ("expired", "critical"):
+        warnings.append(f"Sigorta: {'Süresi Doldu' if ins_status == 'expired' else f'{ins_days} gün kaldı'}")
+    if insp_status in ("expired", "critical"):
+        warnings.append(f"Muayene: {'Süresi Doldu' if insp_status == 'expired' else f'{insp_days} gün kaldı'}")
+    if maint_status in ("expired", "critical"):
+        warnings.append(f"Bakım KM: {maint_rem} km kaldı")
+    if warnings:
+        schedule_alert_email(
+            subject=f"[BAKIM / POLİÇE UYARISI] {vehicle.plate}",
+            body=(
+                f"Araç: {vehicle.plate} ({vehicle.brand} {vehicle.model})\n"
+                f"Uyarılar:\n- " + "\n- ".join(warnings) + "\n"
+            ),
+            recipient_override=settings.alert_email_to if settings else None,
+        )
 
 
 def serialize_vehicle(v: Vehicle) -> dict:
@@ -1013,13 +1160,14 @@ async def receive_tracking_ping(
     """
     vehicle = (
         db.query(Vehicle)
-        .options(joinedload(Vehicle.live_location))
+        .options(joinedload(Vehicle.live_location), joinedload(Vehicle.driver))
         .filter(Vehicle.id == payload.vehicle_id)
         .first()
     )
     if not vehicle:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Araç bulunamadı.")
 
+    settings = get_or_create_alert_settings(db)
     now = datetime.utcnow()
     recorded_at = parse_iso_datetime(payload.timestamp, "timestamp") if payload.timestamp else now
     current_loc = vehicle.live_location
@@ -1028,9 +1176,37 @@ async def receive_tracking_ping(
     ignition_state = False if is_park_event else (True if payload.ignition is None else bool(payload.ignition))
     effective_speed = 0.0 if is_park_event else float(payload.speed or 0.0)
 
+    # Capture previous speed & time for Δv / Δt driving event analysis
+    prev_speed = current_loc.speed if current_loc else None
+    prev_time = current_loc.last_updated if current_loc else None
+    if payload.timestamp:
+        last_hist = (
+            db.query(HistoryRoute)
+            .filter(HistoryRoute.vehicle_id == vehicle.id)
+            .order_by(HistoryRoute.recorded_at.desc(), HistoryRoute.id.desc())
+            .first()
+        )
+        if last_hist:
+            prev_speed = last_hist.speed
+            prev_time = last_hist.recorded_at
+
     # Resolve coordinates: use provided coords, or fall back to last known vehicle location on park lock
     lat = payload.latitude if payload.latitude is not None else (current_loc.latitude if current_loc else None)
     lng = payload.longitude if payload.longitude is not None else (current_loc.longitude if current_loc else None)
+
+    if not is_park_event and not payload.is_mock and payload.accuracy <= 30:
+        evaluate_driving_events(
+            db=db,
+            vehicle=vehicle,
+            prev_speed=prev_speed,
+            prev_time=prev_time,
+            new_speed=effective_speed,
+            new_time=recorded_at,
+            lat=lat,
+            lng=lng,
+            ignition=ignition_state,
+            settings=settings,
+        )
 
     if lat is not None and lng is not None:
         if current_loc:
@@ -1111,14 +1287,16 @@ async def receive_location_batch(
         if polygon is not None:
             geofence_data.append({"id": g.id, "name": g.name, "polygon": polygon})
 
+    settings = get_or_create_alert_settings(db)
     vehicle_ids = {u.vehicle_id for u in updates}
     vehicles_list = (
         db.query(Vehicle)
-        .options(joinedload(Vehicle.live_location))
+        .options(joinedload(Vehicle.live_location), joinedload(Vehicle.driver))
         .filter(Vehicle.id.in_(vehicle_ids))
         .all()
     )
     vehicles_map = {v.id: v for v in vehicles_list}
+    last_ping_state = {}
 
     pending_broadcasts = []
     speed_alerted_in_batch = set()
@@ -1262,8 +1440,31 @@ async def receive_location_batch(
                     "alert": serialize_alert(alert),
                 })
 
-        # 5. Update or insert LiveLocation & accumulate Haversine odometer KM
+        # 5. Update or insert LiveLocation, evaluate Δv/Δt DrivingEvents & accumulate Haversine odometer KM
         now = datetime.utcnow()
+        recorded_at = parse_iso_datetime(update.timestamp, "timestamp") if update.timestamp else now
+
+        if update.vehicle_id in last_ping_state:
+            prev_spd, prev_tm = last_ping_state[update.vehicle_id]
+        elif current_loc:
+            prev_spd, prev_tm = current_loc.speed, current_loc.last_updated
+        else:
+            prev_spd, prev_tm = None, None
+
+        evaluate_driving_events(
+            db=db,
+            vehicle=vehicle,
+            prev_speed=prev_spd,
+            prev_time=prev_tm,
+            new_speed=update.speed,
+            new_time=recorded_at,
+            lat=update.latitude,
+            lng=update.longitude,
+            ignition=update.ignition,
+            settings=settings,
+        )
+        last_ping_state[update.vehicle_id] = (update.speed, recorded_at)
+
         if current_loc:
             if update.ignition:
                 accumulate_odometer(
@@ -1297,7 +1498,6 @@ async def receive_location_batch(
             vehicle.live_location = new_loc
 
         # 6. Append to HistoryRoute
-        recorded_at = parse_iso_datetime(update.timestamp, "timestamp") if update.timestamp else now
         history = HistoryRoute(
             vehicle_id=update.vehicle_id,
             latitude=update.latitude,
@@ -1557,6 +1757,8 @@ async def update_vehicle(
 
     db.commit()
     db.refresh(vehicle)
+    settings = get_or_create_alert_settings(db)
+    notify_vehicle_policy_email_if_urgent(vehicle, settings)
     return serialize_vehicle(vehicle)
 
 
@@ -1579,6 +1781,9 @@ async def delete_vehicle(
         {"vehicle_id": None}, synchronize_session=False
     )
     db.query(Alert).filter(Alert.vehicle_id == vehicle_id).update(
+        {"vehicle_id": None}, synchronize_session=False
+    )
+    db.query(DrivingEvent).filter(DrivingEvent.vehicle_id == vehicle_id).update(
         {"vehicle_id": None}, synchronize_session=False
     )
 
@@ -1842,6 +2047,188 @@ async def get_stats(
         "average_speed": round(avg_speed, 1),
         "maintenance_warning_count": maintenance_warnings,
         "expired_documents_count": expired_docs,
+    }
+
+
+# --- Driver Performance Scores & Alert Settings API (JWT Protected) ---
+
+@app.get("/api/reports/driver-scores")
+async def get_driver_scores_report(
+    start: Optional[str] = Query(default=None),
+    end: Optional[str] = Query(default=None),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    now = datetime.utcnow()
+    start_dt = parse_iso_datetime(start, "start") if start else None
+    end_dt = parse_iso_datetime(end, "end") if end else None
+
+    if start_dt is None and end_dt is None:
+        start_dt = now - timedelta(days=7)
+        end_dt = now
+    elif start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Başlangıç tarihi bitiş tarihinden büyük olamaz.",
+        )
+
+    vehicles = (
+        db.query(Vehicle)
+        .options(joinedload(Vehicle.driver), joinedload(Vehicle.live_location))
+        .order_by(Vehicle.id.asc())
+        .all()
+    )
+    vehicles_map = {v.id: v for v in vehicles}
+
+    ev_query = db.query(DrivingEvent)
+    if start_dt is not None:
+        ev_query = ev_query.filter(DrivingEvent.created_at >= start_dt)
+    if end_dt is not None:
+        ev_query = ev_query.filter(DrivingEvent.created_at <= end_dt)
+    events = ev_query.order_by(DrivingEvent.created_at.desc(), DrivingEvent.id.desc()).all()
+
+    events_by_vehicle = {}
+    for ev in events:
+        if ev.vehicle_id is not None:
+            events_by_vehicle.setdefault(ev.vehicle_id, []).append(ev)
+
+    scores = []
+    a_plus = 0
+    normal_cnt = 0
+    risky_cnt = 0
+
+    for v in vehicles:
+        v_events = events_by_vehicle.get(v.id, [])
+        speeding = sum(1 for e in v_events if e.event_type == "SPEEDING")
+        harsh_brake = sum(1 for e in v_events if e.event_type == "HARSH_BRAKE")
+        harsh_accel = sum(1 for e in v_events if e.event_type == "HARSH_ACCEL")
+        idle_long = sum(1 for e in v_events if e.event_type == "IDLE_LONG")
+
+        raw_score = 100 - (speeding * 5 + harsh_brake * 4 + harsh_accel * 3 + idle_long * 2)
+        score = max(0, min(100, raw_score))
+
+        if score >= 85:
+            grade_code = "A+"
+            grade_label = "A+ Çok İyi"
+            a_plus += 1
+        elif score >= 65:
+            grade_code = "B"
+            grade_label = "B Normal"
+            normal_cnt += 1
+        else:
+            grade_code = "C"
+            grade_label = "C Riskli"
+            risky_cnt += 1
+
+        latest_ev = v_events[0] if v_events else None
+        loc = v.live_location
+        lat = latest_ev.lat if (latest_ev and latest_ev.lat is not None) else (loc.latitude if loc else None)
+        lng = latest_ev.lng if (latest_ev and latest_ev.lng is not None) else (loc.longitude if loc else None)
+
+        scores.append({
+            "vehicle_id": v.id,
+            "plate": v.plate,
+            "brand": v.brand,
+            "model": v.model,
+            "driver_name": v.driver.full_name if v.driver else "Sürücü Atanmadı",
+            "driver_phone": v.driver.phone if v.driver else None,
+            "score": score,
+            "grade_code": grade_code,
+            "grade_label": grade_label,
+            "speeding_count": speeding,
+            "harsh_brake_count": harsh_brake,
+            "harsh_accel_count": harsh_accel,
+            "idle_long_count": idle_long,
+            "total_violations": len(v_events),
+            "last_lat": lat,
+            "last_lng": lng,
+            "latest_event": {
+                "id": latest_ev.id,
+                "event_type": latest_ev.event_type,
+                "speed_kmh": latest_ev.speed_kmh,
+                "lat": latest_ev.lat,
+                "lng": latest_ev.lng,
+                "created_at": latest_ev.created_at.isoformat() if latest_ev.created_at else None,
+            } if latest_ev else None,
+        })
+
+    # Sort lowest score first so risky drivers stand out immediately
+    scores.sort(key=lambda item: (item["score"], -item["total_violations"], item["plate"]))
+
+    recent_events = []
+    for ev in events[:100]:
+        veh = vehicles_map.get(ev.vehicle_id)
+        recent_events.append({
+            "id": ev.id,
+            "vehicle_id": ev.vehicle_id,
+            "plate": veh.plate if veh else f"#{ev.vehicle_id or '-'}",
+            "driver_name": ev.driver_name or (veh.driver.full_name if (veh and veh.driver) else "Sürücü Atanmadı"),
+            "driver_phone": veh.driver.phone if (veh and veh.driver) else None,
+            "event_type": ev.event_type,
+            "speed_kmh": round(float(ev.speed_kmh or 0.0), 1),
+            "lat": ev.lat,
+            "lng": ev.lng,
+            "created_at": ev.created_at.isoformat() if ev.created_at else None,
+        })
+
+    avg_score = round(sum(s["score"] for s in scores) / len(scores), 1) if scores else 100.0
+    return {
+        "period": {
+            "start": start_dt.isoformat() if start_dt else None,
+            "end": end_dt.isoformat() if end_dt else None,
+        },
+        "summary": {
+            "avg_score": avg_score,
+            "a_plus_count": a_plus,
+            "normal_count": normal_cnt,
+            "risky_count": risky_cnt,
+            "total_events": len(events),
+        },
+        "scores": scores,
+        "recent_events": recent_events,
+    }
+
+
+@app.get("/api/settings/alerts")
+async def get_alert_settings_api(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    settings = get_or_create_alert_settings(db)
+    return {
+        "default_speed_limit": float(settings.default_speed_limit or 110.0),
+        "alert_email_to": settings.alert_email_to or "",
+        "whatsapp_manager_phone": settings.whatsapp_manager_phone or "",
+        "smtp_configured": is_smtp_configured(),
+    }
+
+
+@app.put("/api/settings/alerts")
+async def update_alert_settings_api(
+    payload: AlertSettingsUpdate,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    settings = get_or_create_alert_settings(db)
+    if payload.default_speed_limit is not None:
+        settings.default_speed_limit = float(payload.default_speed_limit)
+        if payload.apply_speed_limit_to_all:
+            db.query(Vehicle).update(
+                {"speed_limit": float(payload.default_speed_limit)},
+                synchronize_session=False,
+            )
+    if "alert_email_to" in payload.model_fields_set:
+        settings.alert_email_to = (payload.alert_email_to or "").strip() or None
+    if "whatsapp_manager_phone" in payload.model_fields_set:
+        settings.whatsapp_manager_phone = (payload.whatsapp_manager_phone or "").strip() or None
+
+    db.commit()
+    db.refresh(settings)
+    return {
+        "default_speed_limit": float(settings.default_speed_limit or 110.0),
+        "alert_email_to": settings.alert_email_to or "",
+        "whatsapp_manager_phone": settings.whatsapp_manager_phone or "",
+        "smtp_configured": is_smtp_configured(),
     }
 
 

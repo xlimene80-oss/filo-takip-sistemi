@@ -88,13 +88,41 @@ const ALERT_TYPE_TR = {
   SPEED_VIOLATION: 'Hız İhlali',
 }
 
-const RouteAndReportsManager = ({ vehicles = [] }) => {
+const DRIVING_EVENT_TR = {
+  SPEEDING: 'Hız Aşımı',
+  HARSH_BRAKE: 'Sert Fren',
+  HARSH_ACCEL: 'Ani Hızlanma',
+  IDLE_LONG: 'Uzun Rölanti',
+}
+
+const normalizeWhatsAppPhone = (rawPhone) => {
+  if (!rawPhone) return ''
+  let digits = String(rawPhone).replace(/\D/g, '')
+  if (!digits) return ''
+  if (digits.startsWith('00')) digits = digits.slice(2)
+  if (digits.length === 11 && digits.startsWith('0')) {
+    digits = `90${digits.slice(1)}`
+  } else if (digits.length === 10 && digits.startsWith('5')) {
+    digits = `90${digits}`
+  }
+  return digits
+}
+
+const buildWhatsAppUrl = (phone, message) => {
+  const normalized = normalizeWhatsAppPhone(phone)
+  const encoded = encodeURIComponent(message)
+  return normalized
+    ? `https://wa.me/${normalized}?text=${encoded}`
+    : `https://wa.me/?text=${encoded}`
+}
+
+const RouteAndReportsManager = ({ vehicles = [], alertSettings = null, onOpenSettings }) => {
   const safeVehicles = Array.isArray(vehicles) ? vehicles : []
   const now = new Date()
   const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000)
   const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
 
-  const [subTab, setSubTab] = useState('route') // 'route' | 'fleet' | 'alerts'
+  const [subTab, setSubTab] = useState('route') // 'route' | 'fleet' | 'scores' | 'alerts'
 
   // --- Route History Playback State ---
   const [selectedVehicleId, setSelectedVehicleId] = useState(
@@ -126,6 +154,17 @@ const RouteAndReportsManager = ({ vehicles = [] }) => {
   const [fleetLoading, setFleetLoading] = useState(false)
   const [fleetError, setFleetError] = useState('')
   const [fleetSummary, setFleetSummary] = useState({ totals: {}, vehicles: [] })
+
+  // --- Driver Performance Scorecard State ---
+  const [scoresStart, setScoresStart] = useState(formatDateTimeLocal(weekAgo))
+  const [scoresEnd, setScoresEnd] = useState(formatDateTimeLocal(now))
+  const [scoresLoading, setScoresLoading] = useState(false)
+  const [scoresError, setScoresError] = useState('')
+  const [scoresData, setScoresData] = useState({
+    summary: {},
+    scores: [],
+    recent_events: [],
+  })
 
   // --- Alerts Report State ---
   const [alertsVehicleId, setAlertsVehicleId] = useState('')
@@ -215,6 +254,38 @@ const RouteAndReportsManager = ({ vehicles = [] }) => {
     }
   }, [fleetStart, fleetEnd])
 
+  // Load Driver Performance Scores from GET /api/reports/driver-scores
+  const loadDriverScores = useCallback(async () => {
+    setScoresLoading(true)
+    setScoresError('')
+    try {
+      const params = new URLSearchParams()
+      if (scoresStart) {
+        const d = new Date(scoresStart)
+        if (!Number.isNaN(d.getTime())) params.set('start', d.toISOString())
+      }
+      if (scoresEnd) {
+        const d = new Date(scoresEnd)
+        if (!Number.isNaN(d.getTime())) params.set('end', d.toISOString())
+      }
+      const res = await authFetch(`${API_URL}/api/reports/driver-scores?${params.toString()}`)
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setScoresError(data.detail || 'Sürücü performans karnesi alınamadı.')
+        return
+      }
+      setScoresData({
+        summary: data.summary || {},
+        scores: Array.isArray(data.scores) ? data.scores : [],
+        recent_events: Array.isArray(data.recent_events) ? data.recent_events : [],
+      })
+    } catch {
+      setScoresError('Sunucuya bağlanılamadı.')
+    } finally {
+      setScoresLoading(false)
+    }
+  }, [scoresStart, scoresEnd])
+
   // Load Alerts Report
   const loadAlertsReport = useCallback(async () => {
     setAlertsLoading(true)
@@ -250,6 +321,8 @@ const RouteAndReportsManager = ({ vehicles = [] }) => {
       loadRouteHistory(selectedVehicleId)
     } else if (subTab === 'fleet') {
       loadFleetSummary()
+    } else if (subTab === 'scores') {
+      loadDriverScores()
     } else if (subTab === 'alerts') {
       loadAlertsReport()
     }
@@ -482,6 +555,83 @@ const RouteAndReportsManager = ({ vehicles = [] }) => {
     downloadCsvFile(headers, rows, `km-yakit-bakim-raporu-${new Date().toISOString().slice(0, 10)}.csv`)
   }
 
+  const handleExportScoresCsv = () => {
+    const headers = [
+      'Plaka',
+      'Sürücü',
+      'Telefon',
+      'Performans Puanı (100)',
+      'Güvenlik Derecesi',
+      'Hız Aşımı',
+      'Sert Fren',
+      'Ani Hızlanma',
+      'Uzun Rölanti',
+      'Toplam İhlal',
+    ]
+    const rows = (scoresData.scores || []).map((s) => [
+      s.plate,
+      s.driver_name || '-',
+      s.driver_phone || '-',
+      s.score,
+      s.grade_label,
+      s.speeding_count,
+      s.harsh_brake_count,
+      s.harsh_accel_count,
+      s.idle_long_count,
+      s.total_violations,
+    ])
+    downloadCsvFile(
+      headers,
+      rows,
+      `surucu-performans-karnesi-${new Date().toISOString().slice(0, 10)}.csv`
+    )
+  }
+
+  const openWhatsAppForDriver = (item) => {
+    const targetPhone = item.driver_phone || alertSettings?.whatsapp_manager_phone || ''
+    const timeStr = item.latest_event?.created_at
+      ? formatTrDateTime(item.latest_event.created_at)
+      : formatTrDateTime(new Date().toISOString())
+    const mapsLink =
+      item.last_lat != null && item.last_lng != null
+        ? `https://www.google.com/maps?q=${Number(item.last_lat).toFixed(6)},${Number(item.last_lng).toFixed(6)}`
+        : 'Konum bilgisi yok'
+
+    const msg = [
+      `⚠️ *Filo Takip Sürüş Karnesi / Uyarı*`,
+      `🚛 Plaka: ${item.plate}`,
+      `👤 Sürücü: ${item.driver_name || '-'}`,
+      `🕒 Saat: ${timeStr}`,
+      `⭐ Performans Puanı: *${item.score}/100 (${item.grade_label})*`,
+      `📊 İhlaller: Hız Aşımı: ${item.speeding_count} | Sert Fren: ${item.harsh_brake_count} | Ani Hızlanma: ${item.harsh_accel_count} | Uzun Rölanti: ${item.idle_long_count}`,
+      `📍 Son Konum: ${mapsLink}`,
+      `Lütfen güvenli sürüş kurallarına ve hız limitlerine dikkat edelim.`,
+    ].join('\n')
+
+    window.open(buildWhatsAppUrl(targetPhone, msg), '_blank', 'noopener,noreferrer')
+  }
+
+  const openWhatsAppForEvent = (ev) => {
+    const targetPhone = ev.driver_phone || alertSettings?.whatsapp_manager_phone || ''
+    const evLabel = DRIVING_EVENT_TR[ev.event_type] || ev.event_type
+    const mapsLink =
+      ev.lat != null && ev.lng != null
+        ? `https://www.google.com/maps?q=${Number(ev.lat).toFixed(6)},${Number(ev.lng).toFixed(6)}`
+        : 'Konum bilgisi yok'
+
+    const msg = [
+      `🚨 *Filo Takip Anlık Sürüş İhlali Uyarısı*`,
+      `🚛 Plaka: ${ev.plate}`,
+      `👤 Sürücü: ${ev.driver_name || '-'}`,
+      `⚡ İhlal Türü: *${evLabel}* (${Number(ev.speed_kmh || 0).toFixed(1)} km/s)`,
+      `🕒 Zaman: ${formatTrDateTime(ev.created_at)}`,
+      `📍 Harita Konumu: ${mapsLink}`,
+      `Lütfen sürüş güvenliği için hız ve takip mesafesine dikkat ediniz.`,
+    ].join('\n')
+
+    window.open(buildWhatsAppUrl(targetPhone, msg), '_blank', 'noopener,noreferrer')
+  }
+
   const handleExportAlertsCsv = () => {
     const headers = ['Tarih / Saat', 'Plaka', 'Olay Türü', 'Önem', 'Açıklama']
     const rows = (alertsData.rows || []).map((a) => [
@@ -512,6 +662,7 @@ const RouteAndReportsManager = ({ vehicles = [] }) => {
           {[
             { id: 'route', label: 'Güzergah Geçmişi' },
             { id: 'fleet', label: 'KM & Yakıt Raporu' },
+            { id: 'scores', label: 'Sürücü Performans Karnesi' },
             { id: 'alerts', label: 'Alarmlar & İhlaller' },
           ].map((t) => (
             <button
@@ -908,7 +1059,275 @@ const RouteAndReportsManager = ({ vehicles = [] }) => {
         </div>
       )}
 
-      {/* SUB-TAB 3: ALERTS & VIOLATIONS REPORT */}
+      {/* SUB-TAB 3: DRIVER PERFORMANCE SCORECARD & WHATSAPP ALERTS */}
+      {subTab === 'scores' && (
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+          {/* Controls */}
+          <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-end justify-between gap-3">
+            <div className="flex flex-wrap gap-3 items-end">
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">
+                  Başlangıç
+                </label>
+                <input
+                  type="datetime-local"
+                  value={scoresStart}
+                  onChange={(e) => setScoresStart(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">
+                  Bitiş
+                </label>
+                <input
+                  type="datetime-local"
+                  value={scoresEnd}
+                  onChange={(e) => setScoresEnd(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={loadDriverScores}
+                disabled={scoresLoading}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold"
+              >
+                {scoresLoading ? 'Hesaplanıyor...' : 'Karneyi Güncelle'}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold"
+                >
+                  Bildirim &amp; Limit Ayarları
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={(scoresData.scores || []).length === 0}
+                onClick={handleExportScoresCsv}
+                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-xs font-bold"
+              >
+                Excel (CSV) İndir
+              </button>
+            </div>
+          </div>
+
+          {scoresError && (
+            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300">
+              {scoresError}
+            </div>
+          )}
+
+          {/* Fleet Safety KPIs */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5">
+              <div className="text-[10px] uppercase text-slate-500 font-bold">Filo Ort. Puanı</div>
+              <div className="text-2xl font-black text-emerald-400 font-mono">
+                {Number(scoresData.summary?.avg_score ?? 100).toFixed(1)}
+                <span className="text-xs text-slate-500"> / 100</span>
+              </div>
+            </div>
+            <div className="bg-slate-950 border border-emerald-500/30 rounded-xl p-3.5">
+              <div className="text-[10px] uppercase text-emerald-400 font-bold">A+ Çok İyi</div>
+              <div className="text-2xl font-black text-emerald-400 font-mono">
+                {scoresData.summary?.a_plus_count ?? 0}
+              </div>
+            </div>
+            <div className="bg-slate-950 border border-amber-500/30 rounded-xl p-3.5">
+              <div className="text-[10px] uppercase text-amber-300 font-bold">B Normal</div>
+              <div className="text-2xl font-black text-amber-400 font-mono">
+                {scoresData.summary?.normal_count ?? 0}
+              </div>
+            </div>
+            <div className="bg-slate-950 border border-rose-500/30 rounded-xl p-3.5">
+              <div className="text-[10px] uppercase text-rose-400 font-bold">C Riskli</div>
+              <div className="text-2xl font-black text-rose-400 font-mono">
+                {scoresData.summary?.risky_count ?? 0}
+              </div>
+            </div>
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5">
+              <div className="text-[10px] uppercase text-slate-500 font-bold">Toplam İhlal</div>
+              <div className="text-2xl font-black text-white font-mono">
+                {scoresData.summary?.total_events ?? 0}
+              </div>
+            </div>
+          </div>
+
+          {/* Driver Scorecard Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {(scoresData.scores || []).map((item) => {
+              const gradeStyle =
+                item.grade_code === 'A+'
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                  : item.grade_code === 'B'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : 'bg-rose-500/20 text-rose-300 border-rose-500/50'
+              const barColor =
+                item.grade_code === 'A+'
+                  ? 'bg-emerald-500'
+                  : item.grade_code === 'B'
+                    ? 'bg-amber-500'
+                    : 'bg-rose-500'
+
+              return (
+                <div
+                  key={item.vehicle_id}
+                  className="bg-slate-950 border border-slate-800 rounded-2xl p-4 shadow-lg flex flex-col justify-between space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-mono font-extrabold text-white text-base">
+                        {item.plate}
+                      </div>
+                      <div className="text-xs text-slate-300 font-medium">{item.driver_name}</div>
+                      {item.driver_phone && (
+                        <div className="text-[11px] font-mono text-slate-500">
+                          {item.driver_phone}
+                        </div>
+                      )}
+                    </div>
+                    <span className={`px-2.5 py-1 rounded-full text-xs font-extrabold border ${gradeStyle}`}>
+                      {item.grade_label}
+                    </span>
+                  </div>
+
+                  {/* Score Gauge */}
+                  <div>
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <span className="text-slate-400">Performans Puanı</span>
+                      <span className="font-mono font-black text-white text-sm">
+                        {item.score} / 100
+                      </span>
+                    </div>
+                    <div className="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all ${barColor}`}
+                        style={{ width: `${Math.max(0, Math.min(100, item.score))}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Violation Breakdown */}
+                  <div className="grid grid-cols-4 gap-1.5 text-center bg-slate-900/90 border border-slate-800 rounded-xl p-2">
+                    <div>
+                      <div className="text-sm font-black font-mono text-rose-400">
+                        {item.speeding_count}
+                      </div>
+                      <div className="text-[9px] text-slate-400">Hız Aşımı</div>
+                    </div>
+                    <div>
+                      <div className="text-sm font-black font-mono text-amber-400">
+                        {item.harsh_brake_count}
+                      </div>
+                      <div className="text-[9px] text-slate-400">Sert Fren</div>
+                    </div>
+                    <div>
+                      <div className="text-sm font-black font-mono text-sky-400">
+                        {item.harsh_accel_count}
+                      </div>
+                      <div className="text-[9px] text-slate-400">Ani Hızl.</div>
+                    </div>
+                    <div>
+                      <div className="text-sm font-black font-mono text-slate-300">
+                        {item.idle_long_count}
+                      </div>
+                      <div className="text-[9px] text-slate-400">Rölanti</div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => openWhatsAppForDriver(item)}
+                    className="w-full py-2 px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 hover:text-white text-xs font-bold transition-colors flex items-center justify-center gap-2"
+                  >
+                    <span>WhatsApp ile Uyar / Karne Gönder</span>
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+
+          {/* Recent Individual Driving Events Table */}
+          <div className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+            <div className="px-4 py-3 border-b border-slate-800 bg-slate-900/90 flex items-center justify-between">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                Son Sürüş İhlalleri (SPEEDING / HARSH_BRAKE / HARSH_ACCEL / IDLE_LONG)
+              </h3>
+              <span className="text-xs font-mono text-slate-400">
+                {(scoresData.recent_events || []).length} kayıt
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="bg-slate-900/60 text-[11px] uppercase text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="px-4 py-2.5">Zaman</th>
+                    <th className="px-4 py-2.5">Plaka / Sürücü</th>
+                    <th className="px-4 py-2.5">İhlal Türü</th>
+                    <th className="px-4 py-2.5">Hız</th>
+                    <th className="px-4 py-2.5 text-right">WhatsApp</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {(scoresData.recent_events || []).length === 0 ? (
+                    <tr>
+                      <td colSpan="5" className="px-4 py-8 text-center text-slate-500">
+                        Seçilen tarih aralığında kaydedilmiş sürüş ihlali bulunmuyor — tüm sürücüler
+                        100 puan!
+                      </td>
+                    </tr>
+                  ) : (
+                    (scoresData.recent_events || []).map((ev) => (
+                      <tr key={ev.id} className="hover:bg-slate-900/60">
+                        <td className="px-4 py-2.5 font-mono text-xs text-slate-300 whitespace-nowrap">
+                          {formatTrDateTime(ev.created_at)}
+                        </td>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <span className="font-mono font-bold text-white">{ev.plate}</span>
+                          <span className="ml-2 text-xs text-slate-400">{ev.driver_name}</span>
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span
+                            className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${
+                              ev.event_type === 'SPEEDING'
+                                ? 'bg-rose-500/20 text-rose-300 border-rose-500/50'
+                                : ev.event_type === 'HARSH_BRAKE'
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                                  : 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                            }`}
+                          >
+                            {DRIVING_EVENT_TR[ev.event_type] || ev.event_type}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-xs text-slate-200">
+                          {Number(ev.speed_kmh || 0).toFixed(1)} km/s
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => openWhatsAppForEvent(ev)}
+                            className="px-3 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold"
+                          >
+                            WhatsApp ile Uyar
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 4: ALERTS & VIOLATIONS REPORT */}
       {subTab === 'alerts' && (
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
           <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-end justify-between gap-3">

@@ -38,6 +38,7 @@ class Vehicle(Base):
     live_location = relationship("LiveLocation", back_populates="vehicle", uselist=False, cascade="all, delete-orphan")
     history_routes = relationship("HistoryRoute", back_populates="vehicle", cascade="all, delete-orphan")
     alerts = relationship("Alert", back_populates="vehicle")
+    driving_events = relationship("DrivingEvent", back_populates="vehicle")
 
 
 class Driver(Base):
@@ -100,3 +101,26 @@ class Alert(Base):
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
     vehicle = relationship("Vehicle", back_populates="alerts")
+
+
+class DrivingEvent(Base):
+    __tablename__ = "driving_events"
+    id = Column(Integer, primary_key=True, index=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="SET NULL"), nullable=True, index=True)
+    driver_name = Column(String, nullable=True)
+    event_type = Column(String, index=True)  # SPEEDING | HARSH_BRAKE | HARSH_ACCEL | IDLE_LONG
+    speed_kmh = Column(Float, default=0.0)
+    lat = Column(Float, nullable=True)
+    lng = Column(Float, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    vehicle = relationship("Vehicle", back_populates="driving_events")
+
+
+class AlertSettings(Base):
+    __tablename__ = "alert_settings"
+    id = Column(Integer, primary_key=True, index=True)
+    default_speed_limit = Column(Float, default=110.0)
+    alert_email_to = Column(String, nullable=True)
+    whatsapp_manager_phone = Column(String, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
