@@ -55,6 +55,31 @@ class LocationUpdate(BaseModel):
     timestamp: Optional[str] = None
 
 
+class TrackingPingRequest(BaseModel):
+    vehicle_id: int
+    event_type: str = Field(default="PING")  # REGION_ENTER, REGION_EXIT, PARK_LOCK, PING
+    latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    speed: float = Field(default=0.0, ge=0.0)
+    heading: float = 0.0
+    ignition: Optional[bool] = None
+    accuracy: float = Field(default=5.0, ge=0.0)
+    beacon_uuid: Optional[str] = None
+    beacon_major: Optional[int] = None
+    beacon_minor: Optional[int] = None
+    rssi: Optional[int] = None
+    is_mock: bool = False
+    timestamp: Optional[str] = None
+
+    @field_validator("event_type")
+    @classmethod
+    def normalize_event_type(cls, v: str) -> str:
+        val = v.strip().upper()
+        if val not in {"REGION_ENTER", "REGION_EXIT", "PARK_LOCK", "PING"}:
+            raise ValueError("Geçersiz event_type. İzin verilenler: REGION_ENTER, REGION_EXIT, PARK_LOCK, PING")
+        return val
+
+
 class VehicleCreate(BaseModel):
     plate: str = Field(..., min_length=2, max_length=32)
     brand: str = Field(..., min_length=1, max_length=64)
@@ -919,6 +944,97 @@ async def get_device_vehicles(
         }
         for v in vehicles
     ]
+
+
+@app.post("/api/tracking/ping")
+async def receive_tracking_ping(
+    payload: TrackingPingRequest,
+    _: str = Depends(require_device_api_key),
+    db: Session = Depends(get_db),
+):
+    """
+    24/7 iBeacon cross-platform ping & region event endpoint (Android + iOS).
+    Handles didEnterRegion (REGION_ENTER), didExitRegion (REGION_EXIT / PARK_LOCK), and live PING packets.
+    """
+    vehicle = (
+        db.query(Vehicle)
+        .options(joinedload(Vehicle.live_location))
+        .filter(Vehicle.id == payload.vehicle_id)
+        .first()
+    )
+    if not vehicle:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Araç bulunamadı.")
+
+    now = datetime.utcnow()
+    recorded_at = parse_iso_datetime(payload.timestamp, "timestamp") if payload.timestamp else now
+    current_loc = vehicle.live_location
+
+    is_park_event = payload.event_type in ("REGION_EXIT", "PARK_LOCK") or payload.ignition is False
+    ignition_state = False if is_park_event else (True if payload.ignition is None else bool(payload.ignition))
+    effective_speed = 0.0 if is_park_event else float(payload.speed or 0.0)
+
+    # Resolve coordinates: use provided coords, or fall back to last known vehicle location on park lock
+    lat = payload.latitude if payload.latitude is not None else (current_loc.latitude if current_loc else None)
+    lng = payload.longitude if payload.longitude is not None else (current_loc.longitude if current_loc else None)
+
+    if lat is not None and lng is not None:
+        if current_loc:
+            current_loc.latitude = lat
+            current_loc.longitude = lng
+            current_loc.speed = effective_speed
+            current_loc.heading = payload.heading if not is_park_event else (current_loc.heading or 0.0)
+            current_loc.ignition = ignition_state
+            current_loc.accuracy = payload.accuracy
+            current_loc.is_mock = bool(payload.is_mock)
+            current_loc.last_updated = now
+        else:
+            new_loc = LiveLocation(
+                vehicle_id=vehicle.id,
+                latitude=lat,
+                longitude=lng,
+                speed=effective_speed,
+                heading=payload.heading,
+                ignition=ignition_state,
+                accuracy=payload.accuracy,
+                is_mock=bool(payload.is_mock),
+                last_updated=now,
+            )
+            db.add(new_loc)
+            vehicle.live_location = new_loc
+
+        if not is_park_event and payload.accuracy <= 30:
+            db.add(
+                HistoryRoute(
+                    vehicle_id=vehicle.id,
+                    latitude=lat,
+                    longitude=lng,
+                    speed=effective_speed,
+                    recorded_at=recorded_at,
+                )
+            )
+
+    speed_limit = float(vehicle.speed_limit) if vehicle.speed_limit is not None else 110.0
+    if is_park_event:
+        vehicle.status = "stopped"
+    elif payload.is_mock:
+        vehicle.status = "alarm"
+    elif effective_speed > speed_limit:
+        vehicle.status = "alarm"
+    elif effective_speed > 5:
+        vehicle.status = "active"
+    else:
+        vehicle.status = "idle"
+
+    db.commit()
+    return {
+        "status": "ok",
+        "vehicle_id": vehicle.id,
+        "plate": vehicle.plate,
+        "event_type": payload.event_type,
+        "vehicle_status": vehicle.status,
+        "ignition": ignition_state,
+        "parked_coords": {"latitude": lat, "longitude": lng} if (is_park_event and lat is not None) else None,
+    }
 
 
 @app.post("/api/locations/batch")

@@ -5,16 +5,15 @@ export const BEACON_STATES = {
   AUTO_RESUME: 'AUTO_RESUME',
 }
 
-export const BEACON_LOST_TIMEOUT_MS = 45_000 // 45 seconds without beacon -> STANDBY_PARKED
-export const AUTO_RESUME_DISPLAY_MS = 4_000 // Show AUTO_RESUME state before settling into ACTIVE_DRIVING
-export const DEFAULT_SHIFT_END_TIME = '22:00'
-export const SHIFT_STORAGE_KEY = 'filo_beacon_shift_session_v1'
+export const BEACON_LOST_TIMEOUT_MS = 45_000 // 45s signal loss -> STANDBY_PARKED (fixed park lock, zero GPS)
+export const AUTO_RESUME_DISPLAY_MS = 4_000 // Brief AUTO_RESUME banner before ACTIVE_DRIVING
+export const SHIFT_STORAGE_KEY = 'filo_ibeacon_247_session_v2'
 
 export const STATE_METADATA = {
   [BEACON_STATES.IDLE]: {
-    code: 'IDLE',
-    title: 'Vardiya Kapalı',
-    subtitle: 'QR okutun veya aracınızı seçip beacon eşleştirin',
+    code: 'IDLE · EŞLEŞME YOK',
+    title: 'Araç Eşleşmesi Bekleniyor',
+    subtitle: 'Aracın QR kodunu okutun veya listeden seçip 7/24 iBeacon takibini başlatın',
     ignitionLabel: 'Kapalı',
     badgeCls: 'bg-slate-800 text-slate-300 border-slate-700',
     ringCls: 'border-slate-800',
@@ -22,8 +21,8 @@ export const STATE_METADATA = {
   },
   [BEACON_STATES.ACTIVE_DRIVING]: {
     code: 'DURUM A · ACTIVE_DRIVING',
-    title: 'Araç İçinde / Hareketli',
-    subtitle: 'BLE Beacon algılanıyor · GPS canlı gönderiliyor',
+    title: 'Araç İçinde / Hareketli (7/24)',
+    subtitle: 'Araç iBeacon sinyali algılanıyor · GPS canlı gönderiliyor',
     ignitionLabel: 'Açık',
     badgeCls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
     ringCls: 'border-emerald-500/70 shadow-[0_0_25px_rgba(16,185,129,0.2)]',
@@ -31,8 +30,8 @@ export const STATE_METADATA = {
   },
   [BEACON_STATES.STANDBY_PARKED]: {
     code: 'DURUM B · STANDBY_PARKED',
-    title: 'Fabrikada Durdu / Park Modu',
-    subtitle: 'Beacon 45sn kesildi · Park konumu kilitlendi, GPS gönderimi DURDURULDU',
+    title: 'Araçtan Uzaklaşıldı / Sabit Park',
+    subtitle: 'iBeacon 45sn kesildi · Park noktası kilitlendi, GPS gönderimi DURDURULDU',
     ignitionLabel: 'Kapalı / Park',
     badgeCls: 'bg-amber-500/20 text-amber-300 border-amber-500/50',
     ringCls: 'border-amber-500/70 shadow-[0_0_25px_rgba(245,158,11,0.2)]',
@@ -40,8 +39,8 @@ export const STATE_METADATA = {
   },
   [BEACON_STATES.AUTO_RESUME]: {
     code: 'DURUM C · AUTO_RESUME',
-    title: 'Şoför Araca Geri Bindi',
-    subtitle: 'BLE Beacon tekrar yakalandı · GPS otomatik başlatılıyor',
+    title: 'Araca Yaklaşıldı (didEnterRegion)',
+    subtitle: 'iBeacon tekrar yakalandı · GPS otomatik başlatılıyor',
     ignitionLabel: 'Açık (Otomatik Devam)',
     badgeCls: 'bg-sky-500/20 text-sky-300 border-sky-500/50',
     ringCls: 'border-sky-400 shadow-[0_0_30px_rgba(56,189,248,0.3)]',
@@ -50,15 +49,16 @@ export const STATE_METADATA = {
 }
 
 /**
- * GPS transmission is strictly allowed ONLY in ACTIVE_DRIVING and AUTO_RESUME.
- * In STANDBY_PARKED (driver walking inside factory or driving personal car), ZERO GPS packets are sent.
+ * GPS transmission is strictly allowed ONLY when inside vehicle beacon range
+ * (ACTIVE_DRIVING or AUTO_RESUME). Zero GPS is transmitted in STANDBY_PARKED or IDLE.
+ * There are NO time-of-day or midnight restrictions — operates 24/7 for long-haul and local routes.
  */
 export const shouldTransmitLocation = (state) => {
   return state === BEACON_STATES.ACTIVE_DRIVING || state === BEACON_STATES.AUTO_RESUME
 }
 
 /**
- * Evaluates whether beacon absence has crossed the 45-second threshold to enter STANDBY_PARKED.
+ * Evaluates whether iBeacon absence has crossed the 45-second threshold to enter STANDBY_PARKED.
  */
 export const evaluateBeaconTimeout = (state, lastBeaconSeenAt, nowMs = Date.now()) => {
   if (state !== BEACON_STATES.ACTIVE_DRIVING && state !== BEACON_STATES.AUTO_RESUME) {
@@ -81,8 +81,8 @@ export const evaluateBeaconTimeout = (state, lastBeaconSeenAt, nowMs = Date.now(
 }
 
 /**
- * Handles a BLE Beacon advertisement/signal sighting.
- * If parked in STANDBY_PARKED, immediately triggers AUTO_RESUME without screen interaction.
+ * Handles iBeacon didEnterRegion / signal detection.
+ * If parked in STANDBY_PARKED, immediately triggers AUTO_RESUME with zero user interaction.
  */
 export const transitionOnBeaconDetected = (state) => {
   if (state === BEACON_STATES.STANDBY_PARKED) {
@@ -95,19 +95,45 @@ export const transitionOnBeaconDetected = (state) => {
 }
 
 /**
- * Checks if current wall-clock time has reached or passed the configured shift end time (e.g. "22:00").
+ * Detects if a newly scanned QR code targets a DIFFERENT vehicle than the active stored session.
+ * When switched is true, the previous vehicle session must be automatically closed before binding the new vehicle.
  */
-export const shouldAutoEndShift = (shiftEndTime = DEFAULT_SHIFT_END_TIME, startedAtMs = 0, now = new Date()) => {
-  if (!shiftEndTime || !/^\d{2}:\d{2}$/.test(shiftEndTime)) return false
-  const [endHour, endMinute] = shiftEndTime.split(':').map(Number)
-  const cutoff = new Date(now)
-  cutoff.setHours(endHour, endMinute, 0, 0)
+export const resolveQrVehicleHandoff = (savedSession, qrPlate, qrVehicleId, vehiclesList = []) => {
+  const list = Array.isArray(vehiclesList) ? vehiclesList : []
+  let targetVehicle = null
 
-  // Only trigger auto-close if shift started BEFORE today's cutoff time
-  if (startedAtMs && startedAtMs >= cutoff.getTime()) {
-    return false
+  if (qrVehicleId != null && qrVehicleId !== '') {
+    targetVehicle = list.find((v) => Number(v?.id) === Number(qrVehicleId)) || null
   }
-  return now.getTime() >= cutoff.getTime()
+  if (!targetVehicle && qrPlate) {
+    const normalized = String(qrPlate).trim().toUpperCase()
+    targetVehicle =
+      list.find((v) => String(v?.plate || '').trim().toUpperCase() === normalized) || null
+  }
+
+  if (!targetVehicle) {
+    return { switched: false, previousSession: null, nextVehicle: null }
+  }
+
+  const hasActivePrevious =
+    savedSession &&
+    savedSession.state &&
+    savedSession.state !== BEACON_STATES.IDLE &&
+    savedSession.vehicleId != null
+
+  if (hasActivePrevious && Number(savedSession.vehicleId) !== Number(targetVehicle.id)) {
+    return {
+      switched: true,
+      previousSession: savedSession,
+      nextVehicle: targetVehicle,
+    }
+  }
+
+  return {
+    switched: false,
+    previousSession: null,
+    nextVehicle: targetVehicle,
+  }
 }
 
 export const saveShiftSession = (session) => {

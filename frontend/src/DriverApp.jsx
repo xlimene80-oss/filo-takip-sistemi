@@ -4,22 +4,23 @@ import {
   AUTO_RESUME_DISPLAY_MS,
   BEACON_LOST_TIMEOUT_MS,
   BEACON_STATES,
-  DEFAULT_SHIFT_END_TIME,
   STATE_METADATA,
   clearShiftSession,
   evaluateBeaconTimeout,
   loadShiftSession,
+  resolveQrVehicleHandoff,
   saveShiftSession,
-  shouldAutoEndShift,
   shouldTransmitLocation,
   transitionOnBeaconDetected,
 } from './beaconStateMachine'
 import {
+  DEFAULT_IBEACON_UUID,
+  getPlatformLabel,
   isNativeCapacitor,
-  isWebBluetoothSupported,
   pairVehicleBeacon,
-  startBeaconScanner,
+  sendTrackingPing,
   startGpsWatcher,
+  startIBeaconRegionMonitor,
 } from './services/beaconService'
 
 // IndexedDB Helper for Offline Black Box Buffer
@@ -75,23 +76,20 @@ const clearStoredLocations = async () => {
 }
 
 const DriverApp = () => {
-  const savedSession = loadShiftSession()
+  const initialSessionRef = useRef(loadShiftSession())
+  const savedSession = initialSessionRef.current
 
   const [selectedPlate, setSelectedPlate] = useState(savedSession?.selectedPlate || '')
   const [vehicleId, setVehicleId] = useState(savedSession?.vehicleId || 1)
   const [vehicles, setVehicles] = useState([])
 
-  // 3-State Smart BLE Beacon State Machine
+  // 24/7 Time-Limit-Free iBeacon State Machine
   const [machineState, setMachineState] = useState(
     savedSession?.state && savedSession.state !== BEACON_STATES.IDLE
       ? savedSession.state
       : BEACON_STATES.IDLE
   )
   const [pairedBeacon, setPairedBeacon] = useState(savedSession?.beacon || null)
-  const [shiftEndTime, setShiftEndTime] = useState(
-    savedSession?.shiftEndTime || DEFAULT_SHIFT_END_TIME
-  )
-  const [shiftStartedAt, setShiftStartedAt] = useState(savedSession?.startedAt || 0)
   const [lockedParkCoords, setLockedParkCoords] = useState(
     savedSession?.lockedParkCoords || null
   )
@@ -101,6 +99,7 @@ const DriverApp = () => {
   )
   const [lastRssi, setLastRssi] = useState(null)
   const [beaconNotice, setBeaconNotice] = useState('')
+  const [handoffNotice, setHandoffNotice] = useState('')
   const [eventLog, setEventLog] = useState([])
 
   // Telemetry & Device State
@@ -109,16 +108,17 @@ const DriverApp = () => {
   const [isIOS, setIsIOS] = useState(false)
   const [isStandalone, setIsStandalone] = useState(false)
   const [bufferCount, setBufferCount] = useState(0)
-  const [lastCoords, setLastCoords] = useState(null)
+  const [lastCoords, setLastCoords] = useState(savedSession?.lastCoords || null)
   const [speed, setSpeed] = useState(0)
   const [mockAlert, setMockAlert] = useState(false)
   const [usingCapacitor] = useState(() => isNativeCapacitor())
   const [showTestControls, setShowTestControls] = useState(false)
   const [virtualBeaconPresent, setVirtualBeaconPresent] = useState(true)
 
-  // Refs to avoid stale closures in background callbacks
+  // Refs for background callbacks
   const stateRef = useRef(machineState)
   const vehicleIdRef = useRef(vehicleId)
+  const pairedBeaconRef = useRef(pairedBeacon)
   const lastCoordsRef = useRef(lastCoords)
   const lastBeaconSeenRef = useRef(lastBeaconSeenAt)
   const wakeLockRef = useRef(null)
@@ -135,6 +135,10 @@ const DriverApp = () => {
   }, [vehicleId])
 
   useEffect(() => {
+    pairedBeaconRef.current = pairedBeacon
+  }, [pairedBeacon])
+
+  useEffect(() => {
     lastCoordsRef.current = lastCoords
   }, [lastCoords])
 
@@ -148,10 +152,12 @@ const DriverApp = () => {
       minute: '2-digit',
       second: '2-digit',
     })
-    setEventLog((prev) => [{ id: Date.now() + Math.random(), time: timeStr, message }, ...prev].slice(0, 12))
+    setEventLog((prev) =>
+      [{ id: Date.now() + Math.random(), time: timeStr, message }, ...prev].slice(0, 14)
+    )
   }, [])
 
-  // Persist shift session across reloads while shift is active (driving or standby parked)
+  // Persist 24/7 paired vehicle session (never expires by clock time)
   useEffect(() => {
     if (machineState === BEACON_STATES.IDLE) {
       clearShiftSession()
@@ -161,34 +167,45 @@ const DriverApp = () => {
       vehicleId,
       selectedPlate,
       beacon: pairedBeacon
-        ? { id: pairedBeacon.id, name: pairedBeacon.name, platform: pairedBeacon.platform }
+        ? {
+            id: pairedBeacon.id,
+            uuid: pairedBeacon.uuid || DEFAULT_IBEACON_UUID,
+            name: pairedBeacon.name,
+            platform: pairedBeacon.platform,
+          }
         : null,
-      shiftEndTime,
-      startedAt: shiftStartedAt,
       lockedParkCoords,
+      lastCoords,
       state: machineState,
     })
-  }, [machineState, vehicleId, selectedPlate, pairedBeacon, shiftEndTime, shiftStartedAt, lockedParkCoords])
+  }, [machineState, vehicleId, selectedPlate, pairedBeacon, lockedParkCoords, lastCoords])
 
-  // Send single location or park-lock packet to backend
-  const sendLocationPacket = useCallback(async (payload) => {
+  // Send iBeacon ping or park-lock event to POST /api/tracking/ping (with offline buffer fallback)
+  const dispatchTrackingPing = useCallback(async (pingPayload) => {
     if (navigator.onLine) {
       try {
-        const res = await fetch(`${API_URL}/api/locations/batch`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-API-Key': DEVICE_API_KEY,
-          },
-          body: JSON.stringify([payload]),
+        await sendTrackingPing({
+          apiUrl: API_URL,
+          apiKey: DEVICE_API_KEY,
+          payload: pingPayload,
         })
-        if (!res.ok) throw new Error('HTTP error')
+        return
       } catch {
-        await saveLocationToDB(payload)
-        setBufferCount((prev) => prev + 1)
+        // Fall back to offline buffer if coordinates are present
       }
-    } else {
-      await saveLocationToDB(payload)
+    }
+    if (pingPayload.latitude != null && pingPayload.longitude != null) {
+      await saveLocationToDB({
+        vehicle_id: pingPayload.vehicle_id,
+        latitude: pingPayload.latitude,
+        longitude: pingPayload.longitude,
+        speed: pingPayload.speed || 0,
+        heading: pingPayload.heading || 0,
+        ignition: pingPayload.ignition !== false,
+        accuracy: pingPayload.accuracy || 5.0,
+        is_mock: Boolean(pingPayload.is_mock),
+        timestamp: pingPayload.timestamp || new Date().toISOString(),
+      })
       setBufferCount((prev) => prev + 1)
     }
   }, [])
@@ -217,7 +234,7 @@ const DriverApp = () => {
     }
   }, [])
 
-  // Wake Lock API management (keeps PWA alive while driving/standby)
+  // Wake Lock API management
   const requestWakeLock = useCallback(async () => {
     try {
       if ('wakeLock' in navigator && !wakeLockRef.current) {
@@ -246,7 +263,6 @@ const DriverApp = () => {
     }
   }, [])
 
-  // Re-acquire Wake Lock when PWA returns to foreground during active shift
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && stateRef.current !== BEACON_STATES.IDLE) {
@@ -257,19 +273,45 @@ const DriverApp = () => {
     return () => document.removeEventListener('visibilitychange', handleVisibility)
   }, [requestWakeLock])
 
-  // Initial QR param & vehicle list load
+  const stopActiveGps = useCallback(async () => {
+    if (stopGpsRef.current) {
+      await stopGpsRef.current()
+      stopGpsRef.current = null
+    }
+  }, [])
+
+  const stopActiveBle = useCallback(async () => {
+    if (stopBleRef.current) {
+      await stopBleRef.current()
+      stopBleRef.current = null
+    }
+  }, [])
+
+  // Close a specific vehicle's session cleanly (sends PARK_LOCK to backend)
+  const closeVehicleSessionRemote = useCallback(
+    async (targetVehicleId, coords) => {
+      if (targetVehicleId == null) return
+      await dispatchTrackingPing({
+        vehicle_id: targetVehicleId,
+        event_type: 'PARK_LOCK',
+        latitude: coords?.latitude ?? null,
+        longitude: coords?.longitude ?? null,
+        speed: 0,
+        heading: 0,
+        ignition: false,
+        accuracy: coords?.accuracy || 5.0,
+        timestamp: new Date().toISOString(),
+      })
+    },
+    [dispatchTrackingPing]
+  )
+
+  // Initial QR param check + Automatic QR Vehicle Handoff (closes previous vehicle session automatically!)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const plateParam = params.get('plate')
+    const vehicleIdParam = params.get('vehicle_id')
     const beaconParam = params.get('beacon')
-    if (plateParam) setSelectedPlate(plateParam)
-    if (beaconParam && !pairedBeacon) {
-      setPairedBeacon({
-        id: beaconParam,
-        name: beaconParam,
-        platform: usingCapacitor ? 'capacitor' : 'qr-paired',
-      })
-    }
 
     const userAgent = window.navigator.userAgent.toLowerCase()
     setIsIOS(/iphone|ipad|ipod/.test(userAgent))
@@ -283,16 +325,61 @@ const DriverApp = () => {
       headers: { 'X-API-Key': DEVICE_API_KEY },
     })
       .then((res) => (res.ok ? res.json() : []))
-      .then((data) => {
+      .then(async (data) => {
         const list = Array.isArray(data) ? data : []
         setVehicles(list)
-        if (plateParam) {
-          const found = list.find((v) => v?.plate === plateParam)
-          if (found) {
-            setVehicleId(found.id)
-            setSelectedPlate(found.plate)
+
+        const handoff = resolveQrVehicleHandoff(
+          initialSessionRef.current,
+          plateParam,
+          vehicleIdParam,
+          list
+        )
+
+        if (handoff.switched && handoff.previousSession && handoff.nextVehicle) {
+          // Automatically close previous vehicle's active session & park-lock it
+          await closeVehicleSessionRemote(
+            handoff.previousSession.vehicleId,
+            handoff.previousSession.lastCoords || handoff.previousSession.lockedParkCoords
+          )
+          clearShiftSession()
+
+          const nextV = handoff.nextVehicle
+          const now = Date.now()
+          setVehicleId(nextV.id)
+          setSelectedPlate(nextV.plate || '')
+          setLockedParkCoords(null)
+          setLastCoords(null)
+          setSpeed(0)
+          setVirtualBeaconPresent(true)
+          setLastBeaconSeenAt(now)
+          lastBeaconSeenRef.current = now
+          setPairedBeacon({
+            id: beaconParam || `IBEACON-${nextV.id}`,
+            uuid: DEFAULT_IBEACON_UUID,
+            name: beaconParam || `${nextV.plate} iBeacon`,
+            platform: usingCapacitor ? 'capacitor' : 'qr-paired',
+          })
+          setMachineState(BEACON_STATES.ACTIVE_DRIVING)
+
+          const msg = `QR Geçişi: Önceki araç (${handoff.previousSession.selectedPlate || `#${handoff.previousSession.vehicleId}`}) oturumu otomatik kapatıldı → ${nextV.plate} aracına geçildi.`
+          setHandoffNotice(msg)
+          appendLog(msg)
+          return
+        }
+
+        if (handoff.nextVehicle) {
+          setVehicleId(handoff.nextVehicle.id)
+          setSelectedPlate(handoff.nextVehicle.plate || '')
+          if (beaconParam) {
+            setPairedBeacon({
+              id: beaconParam,
+              uuid: DEFAULT_IBEACON_UUID,
+              name: beaconParam,
+              platform: usingCapacitor ? 'capacitor' : 'qr-paired',
+            })
           }
-        } else if (!savedSession?.vehicleId && list.length > 0) {
+        } else if (!initialSessionRef.current?.vehicleId && list.length > 0) {
           setVehicleId(list[0].id)
           setSelectedPlate(list[0].plate || '')
         }
@@ -311,63 +398,54 @@ const DriverApp = () => {
       window.removeEventListener('online', handleOnline)
       window.removeEventListener('offline', handleOffline)
     }
-  }, [syncBufferedLocations, usingCapacitor])
+  }, [syncBufferedLocations, closeVehicleSessionRemote, usingCapacitor, appendLog])
 
-  // Stop GPS watcher helper
-  const stopActiveGps = useCallback(async () => {
-    if (stopGpsRef.current) {
-      await stopGpsRef.current()
-      stopGpsRef.current = null
-    }
-  }, [])
+  // DURUM B — STANDBY_PARKED (didExitRegion / 45s no beacon -> Lock park point & STOP GPS completely)
+  const enterStandbyParked = useCallback(
+    async (sourceLabel = 'iBeacon 45sn kesildi') => {
+      if (
+        stateRef.current === BEACON_STATES.STANDBY_PARKED ||
+        stateRef.current === BEACON_STATES.IDLE
+      ) {
+        return
+      }
+      clearTimeout(autoResumeTimerRef.current)
+      await stopActiveGps()
 
-  // Stop BLE scanner helper
-  const stopActiveBle = useCallback(async () => {
-    if (stopBleRef.current) {
-      await stopBleRef.current()
-      stopBleRef.current = null
-    }
-  }, [])
+      const coords = lastCoordsRef.current
+      if (coords && coords.latitude != null && coords.longitude != null) {
+        setLockedParkCoords({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          lockedAt: new Date().toISOString(),
+        })
+      }
 
-  // Transition into DURUM B: STANDBY_PARKED (Lock park position & STOP GPS transmission completely)
-  const enterStandbyParked = useCallback(async () => {
-    if (stateRef.current === BEACON_STATES.STANDBY_PARKED || stateRef.current === BEACON_STATES.IDLE) {
-      return
-    }
-    clearTimeout(autoResumeTimerRef.current)
-
-    // 1. Immediately halt all GPS watching/transmission
-    await stopActiveGps()
-
-    // 2. Lock last known coordinates as parked location and notify server (Kontak: Kapalı / Park)
-    const coords = lastCoordsRef.current
-    if (coords && coords.latitude != null && coords.longitude != null) {
-      setLockedParkCoords({
-        latitude: coords.latitude,
-        longitude: coords.longitude,
-        lockedAt: new Date().toISOString(),
-      })
-      await sendLocationPacket({
+      await dispatchTrackingPing({
         vehicle_id: vehicleIdRef.current,
-        latitude: coords.latitude,
-        longitude: coords.longitude,
+        event_type: 'REGION_EXIT',
+        latitude: coords?.latitude ?? null,
+        longitude: coords?.longitude ?? null,
         speed: 0,
         heading: 0,
         ignition: false,
-        accuracy: coords.accuracy || 5.0,
-        is_mock: false,
+        accuracy: coords?.accuracy || 5.0,
+        beacon_uuid: pairedBeaconRef.current?.uuid || DEFAULT_IBEACON_UUID,
         timestamp: new Date().toISOString(),
       })
-    }
 
-    setSpeed(0)
-    setMachineState(BEACON_STATES.STANDBY_PARKED)
-    appendLog('DURUM B (STANDBY_PARKED): Beacon 45sn kesildi — Park konumu kilitlendi, GPS durduruldu.')
-  }, [stopActiveGps, sendLocationPacket, appendLog])
+      setSpeed(0)
+      setMachineState(BEACON_STATES.STANDBY_PARKED)
+      appendLog(
+        `DURUM B (STANDBY_PARKED): ${sourceLabel} — Sabit park noktası kilitlendi, GPS tamamen durduruldu.`
+      )
+    },
+    [stopActiveGps, dispatchTrackingPing, appendLog]
+  )
 
-  // Handle BLE Beacon signal sighting -> keeps ACTIVE_DRIVING alive or triggers DURUM C: AUTO_RESUME
+  // DURUM C — AUTO_RESUME / DURUM A — ACTIVE_DRIVING (didEnterRegion / iBeacon detected)
   const onBeaconDetected = useCallback(
-    (signal = {}) => {
+    (signal = {}, fromRegionEvent = false) => {
       const now = Date.now()
       setLastBeaconSeenAt(now)
       lastBeaconSeenRef.current = now
@@ -378,59 +456,100 @@ const DriverApp = () => {
       if (resumed) {
         setLockedParkCoords(null)
         setMachineState(BEACON_STATES.AUTO_RESUME)
-        appendLog('DURUM C (AUTO_RESUME): Araç Beacon sinyali tekrar yakalandı — GPS otomatik yeniden başlatıldı!')
+        appendLog(
+          fromRegionEvent
+            ? 'DURUM C (didEnterRegion → AUTO_RESUME): iBeacon bölgesine girildi — GPS otomatik başladı!'
+            : 'DURUM C (AUTO_RESUME): Araç iBeacon sinyali yakalandı — GPS otomatik yeniden başlatıldı!'
+        )
+
+        // Immediately send REGION_ENTER ping to server
+        dispatchTrackingPing({
+          vehicle_id: vehicleIdRef.current,
+          event_type: 'REGION_ENTER',
+          latitude: lastCoordsRef.current?.latitude ?? null,
+          longitude: lastCoordsRef.current?.longitude ?? null,
+          speed: 0,
+          heading: 0,
+          ignition: true,
+          accuracy: lastCoordsRef.current?.accuracy || 5.0,
+          beacon_uuid: signal.uuid || pairedBeaconRef.current?.uuid || DEFAULT_IBEACON_UUID,
+          rssi: signal.rssi ?? null,
+          timestamp: new Date().toISOString(),
+        })
+
         clearTimeout(autoResumeTimerRef.current)
         autoResumeTimerRef.current = setTimeout(() => {
           if (stateRef.current === BEACON_STATES.AUTO_RESUME) {
             setMachineState(BEACON_STATES.ACTIVE_DRIVING)
-            appendLog('DURUM A (ACTIVE_DRIVING): Canlı sürüş takibi aktif (Kontak: Açık).')
+            appendLog('DURUM A (ACTIVE_DRIVING): 7/24 canlı sürüş takibi aktif (Kontak: Açık).')
           }
         }, AUTO_RESUME_DISPLAY_MS)
       } else if (nextState !== stateRef.current) {
         setMachineState(nextState)
       }
     },
-    [appendLog]
+    [appendLog, dispatchTrackingPing]
   )
 
-  // Full Shift Termination (Manual "Mesaiyi Bitir" OR Automatic 22:00 cutoff)
-  const endShiftCompletely = useCallback(
-    async (reason = 'Mesai şoför tarafından sonlandırıldı.') => {
+  // Manual full unpair ("Eşleşmeyi Kapat")
+  const endPairingCompletely = useCallback(
+    async (reason = 'Araç eşleşmesi sürücü tarafından kapatıldı.') => {
       clearTimeout(autoResumeTimerRef.current)
       await stopActiveGps()
       await stopActiveBle()
       await releaseWakeLock()
 
-      // Send final ignition-off lock if we were actively driving
-      if (
-        shouldTransmitLocation(stateRef.current) &&
-        lastCoordsRef.current &&
-        lastCoordsRef.current.latitude != null
-      ) {
-        await sendLocationPacket({
-          vehicle_id: vehicleIdRef.current,
-          latitude: lastCoordsRef.current.latitude,
-          longitude: lastCoordsRef.current.longitude,
-          speed: 0,
-          heading: 0,
-          ignition: false,
-          accuracy: lastCoordsRef.current.accuracy || 5.0,
-          is_mock: false,
-          timestamp: new Date().toISOString(),
-        })
+      if (shouldTransmitLocation(stateRef.current)) {
+        await closeVehicleSessionRemote(vehicleIdRef.current, lastCoordsRef.current)
       }
 
       clearShiftSession()
       setSpeed(0)
       setLockedParkCoords(null)
-      setShiftStartedAt(0)
+      setHandoffNotice('')
       setMachineState(BEACON_STATES.IDLE)
       appendLog(reason)
     },
-    [stopActiveGps, stopActiveBle, releaseWakeLock, sendLocationPacket, appendLog]
+    [stopActiveGps, stopActiveBle, releaseWakeLock, closeVehicleSessionRemote, appendLog]
   )
 
-  // Manage GPS Watcher lifecycle strictly according to State Machine (ACTIVE_DRIVING / AUTO_RESUME ONLY)
+  // Manual quick switch to another vehicle (closes previous vehicle session automatically!)
+  const handleSwitchVehicle = async (newVehicleId) => {
+    const nextV = vehicles.find((v) => Number(v.id) === Number(newVehicleId))
+    if (!nextV || Number(nextV.id) === Number(vehicleId)) return
+
+    const prevPlate = selectedPlate || `Araç #${vehicleId}`
+    if (machineState !== BEACON_STATES.IDLE) {
+      await stopActiveGps()
+      await stopActiveBle()
+      await closeVehicleSessionRemote(vehicleId, lastCoordsRef.current || lockedParkCoords)
+    }
+
+    const now = Date.now()
+    setVehicleId(nextV.id)
+    setSelectedPlate(nextV.plate || '')
+    setLockedParkCoords(null)
+    setLastCoords(null)
+    setSpeed(0)
+    setVirtualBeaconPresent(true)
+    setLastBeaconSeenAt(now)
+    lastBeaconSeenRef.current = now
+    setPairedBeacon({
+      id: `IBEACON-${nextV.id}`,
+      uuid: DEFAULT_IBEACON_UUID,
+      name: `${nextV.plate} iBeacon`,
+      platform: usingCapacitor ? 'capacitor' : 'web-pwa',
+    })
+
+    if (machineState !== BEACON_STATES.IDLE) {
+      setMachineState(BEACON_STATES.ACTIVE_DRIVING)
+      const msg = `Araç Değişimi: ${prevPlate} oturumu otomatik kapatıldı → ${nextV.plate} aktif edildi.`
+      setHandoffNotice(msg)
+      appendLog(msg)
+    }
+  }
+
+  // GPS Watcher Lifecycle — strictly active ONLY in ACTIVE_DRIVING / AUTO_RESUME
   useEffect(() => {
     let cancelled = false
 
@@ -443,7 +562,6 @@ const DriverApp = () => {
 
       const stopFn = await startGpsWatcher({
         onLocation: (loc) => {
-          // Hard guard: never transmit GPS if state transitioned to STANDBY_PARKED or IDLE
           if (!shouldTransmitLocation(stateRef.current)) return
 
           const currentSpeed = Number(loc.speed || 0)
@@ -455,21 +573,21 @@ const DriverApp = () => {
           })
           setMockAlert(Boolean(loc.isMock))
 
-          sendLocationPacket({
+          dispatchTrackingPing({
             vehicle_id: vehicleIdRef.current,
+            event_type: 'PING',
             latitude: loc.latitude,
             longitude: loc.longitude,
             speed: currentSpeed,
             heading: loc.heading || 0,
             ignition: true,
             accuracy: loc.accuracy || 5.0,
+            beacon_uuid: pairedBeaconRef.current?.uuid || DEFAULT_IBEACON_UUID,
             is_mock: Boolean(loc.isMock),
             timestamp: new Date().toISOString(),
           })
         },
-        onError: (msg) => {
-          setBeaconNotice(msg)
-        },
+        onError: (msg) => setBeaconNotice(msg),
       })
 
       if (cancelled) {
@@ -483,9 +601,9 @@ const DriverApp = () => {
     return () => {
       cancelled = true
     }
-  }, [machineState, stopActiveGps, sendLocationPacket])
+  }, [machineState, stopActiveGps, dispatchTrackingPing])
 
-  // Manage background BLE Scanner across ACTIVE_DRIVING, STANDBY_PARKED, and AUTO_RESUME
+  // 24/7 iBeacon Region Monitor (didEnterRegion / didExitRegion + BLE Scan)
   useEffect(() => {
     if (machineState === BEACON_STATES.IDLE) {
       stopActiveBle()
@@ -493,14 +611,19 @@ const DriverApp = () => {
     }
 
     let cancelled = false
-    let heartbeatSimInterval = null
+    let virtualHeartbeat = null
 
-    const initBle = async () => {
+    const initMonitor = async () => {
       await requestWakeLock()
-      if (pairedBeacon && (pairedBeacon.platform === 'capacitor' || pairedBeacon.rawDevice)) {
-        const stopFn = await startBeaconScanner({
+      if (
+        pairedBeacon &&
+        (usingCapacitor || pairedBeacon.rawDevice)
+      ) {
+        const stopFn = await startIBeaconRegionMonitor({
           beacon: pairedBeacon,
-          onBeaconSignal: onBeaconDetected,
+          onDidEnterRegion: (ev) => onBeaconDetected(ev, true),
+          onDidExitRegion: () => enterStandbyParked('iBeacon didExitRegion algılandı'),
+          onBeaconSignal: (sig) => onBeaconDetected(sig, false),
           onError: (msg) => setBeaconNotice(msg),
         })
         if (cancelled) {
@@ -509,53 +632,51 @@ const DriverApp = () => {
           stopBleRef.current = stopFn
         }
       } else {
-        // Virtual/QR-paired fallback heartbeat (keeps ACTIVE_DRIVING alive while virtualBeaconPresent is true)
-        heartbeatSimInterval = setInterval(() => {
+        virtualHeartbeat = setInterval(() => {
           if (virtualBeaconPresent && stateRef.current !== BEACON_STATES.IDLE) {
-            onBeaconDetected({ rssi: -58 })
+            onBeaconDetected({ rssi: -56 }, false)
           }
         }, 5000)
       }
     }
 
-    initBle()
+    initMonitor()
 
     return () => {
       cancelled = true
-      if (heartbeatSimInterval) clearInterval(heartbeatSimInterval)
+      if (virtualHeartbeat) clearInterval(virtualHeartbeat)
       stopActiveBle()
     }
-  }, [machineState !== BEACON_STATES.IDLE, pairedBeacon, virtualBeaconPresent, requestWakeLock, stopActiveBle, onBeaconDetected])
+  }, [
+    machineState !== BEACON_STATES.IDLE,
+    pairedBeacon,
+    virtualBeaconPresent,
+    usingCapacitor,
+    requestWakeLock,
+    stopActiveBle,
+    onBeaconDetected,
+    enterStandbyParked,
+  ])
 
-  // 1-second watchdog: 45s Beacon absence -> STANDBY_PARKED + 22:00 auto shift close
+  // 1-second 45s Beacon absence watchdog ONLY (NO clock/nighttime cutoff — 7/24 operation!)
   useEffect(() => {
     if (machineState === BEACON_STATES.IDLE) return
 
     const timer = setInterval(() => {
-      const nowDate = new Date()
-
-      // Check automatic shift end time (default 22:00)
-      if (shouldAutoEndShift(shiftEndTime, shiftStartedAt, nowDate)) {
-        endShiftCompletely(`Mesai bitiş saati (${shiftEndTime}) doldu — bekleme modu otomatik sonlandırıldı.`)
-        return
-      }
-
-      // Check 45-second Beacon signal loss timeout
       const evaluation = evaluateBeaconTimeout(
         stateRef.current,
         lastBeaconSeenRef.current,
-        nowDate.getTime()
+        Date.now()
       )
       setBeaconCountdownSec(evaluation.remainingSeconds)
       if (evaluation.timedOut) {
-        enterStandbyParked()
+        enterStandbyParked('iBeacon 45 saniye boyunca algılanmadı')
       }
     }, 1000)
 
     return () => clearInterval(timer)
-  }, [machineState, shiftEndTime, shiftStartedAt, enterStandbyParked, endShiftCompletely])
+  }, [machineState, enterStandbyParked])
 
-  // Cleanup on unmount
   useEffect(() => {
     return () => {
       clearTimeout(autoResumeTimerRef.current)
@@ -565,44 +686,45 @@ const DriverApp = () => {
     }
   }, [stopActiveGps, stopActiveBle, releaseWakeLock])
 
-  // Pair physical BLE Beacon button handler
   const handlePairBeacon = async () => {
     setBeaconNotice('')
     try {
       const device = await pairVehicleBeacon('')
       setPairedBeacon(device)
-      setBeaconNotice(`BLE Beacon eşleştirildi: ${device.name}`)
-      appendLog(`BLE Beacon eşleştirildi: ${device.name} (${device.platform})`)
+      setBeaconNotice(`iBeacon eşleştirildi: ${device.name}`)
+      appendLog(`iBeacon eşleştirildi: ${device.name} (${device.platform})`)
     } catch (err) {
       setBeaconNotice(err?.message || 'BLE cihaz seçimi iptal edildi.')
     }
   }
 
-  // Start morning shift & enter DURUM A: ACTIVE_DRIVING
-  const handleStartShift = async () => {
+  const handleStartTracking = async () => {
     const now = Date.now()
     setBeaconNotice('')
+    setHandoffNotice('')
     setVirtualBeaconPresent(true)
     setLastBeaconSeenAt(now)
     lastBeaconSeenRef.current = now
     setBeaconCountdownSec(Math.round(BEACON_LOST_TIMEOUT_MS / 1000))
-    setShiftStartedAt(now)
     setLockedParkCoords(null)
 
     if (!pairedBeacon) {
       setPairedBeacon({
-        id: `VEHICLE-BEACON-${vehicleId}`,
-        name: `${selectedPlate || `ARAÇ-${vehicleId}`} Beacon`,
+        id: `IBEACON-${vehicleId}`,
+        uuid: DEFAULT_IBEACON_UUID,
+        name: `${selectedPlate || `ARAÇ-${vehicleId}`} iBeacon`,
         platform: usingCapacitor ? 'capacitor' : 'web-pwa',
       })
     }
 
     await requestWakeLock()
     setMachineState(BEACON_STATES.ACTIVE_DRIVING)
-    appendLog(`DURUM A (ACTIVE_DRIVING): ${selectedPlate || `Araç #${vehicleId}`} vardiyası başlatıldı (Kontak: Açık).`)
+    appendLog(
+      `DURUM A (ACTIVE_DRIVING): ${selectedPlate || `Araç #${vehicleId}`} 7/24 iBeacon takibi başlatıldı.`
+    )
   }
 
-  const isShiftRunning = machineState !== BEACON_STATES.IDLE
+  const isPairedActive = machineState !== BEACON_STATES.IDLE
   const meta = STATE_METADATA[machineState] || STATE_METADATA[BEACON_STATES.IDLE]
 
   return (
@@ -614,7 +736,7 @@ const DriverApp = () => {
             FİLO SÜRÜCÜ TERMİNALİ
           </h1>
           <p className="text-[11px] text-slate-400">
-            Akıllı BLE Beacon · 3 Durumlu Otomatik Takip
+            7/24 Saat Sınırsız · Android &amp; iOS iBeacon Takip
           </p>
         </div>
         <div className="flex items-center space-x-2">
@@ -629,12 +751,20 @@ const DriverApp = () => {
         </div>
       </div>
 
+      {/* Automatic QR Handoff Notice */}
+      {handoffNotice && (
+        <div className="w-full max-w-md bg-sky-500/15 border border-sky-500/40 rounded-xl p-3 text-xs text-sky-300 font-semibold">
+          {handoffNotice}
+        </div>
+      )}
+
       {/* iOS PWA Warning */}
-      {isIOS && !isStandalone && (
+      {isIOS && !isStandalone && !usingCapacitor && (
         <div className="w-full max-w-md bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-xs text-amber-300">
-          <p className="font-bold mb-0.5">iPhone / PWA Kullanıcıları:</p>
+          <p className="font-bold mb-0.5">iPhone Kullanıcıları için:</p>
           <p>
-            Kesintisiz takip için <b>Paylaş &gt; Ana Ekrana Ekle</b> ile yükleyin.
+            Ekran kilitliyken 7/24 iBeacon <code>didEnterRegion</code> uyandırması için
+            Capacitor iOS uygulaması veya <b>Ana Ekrana Ekle</b> modu önerilir.
           </p>
         </div>
       )}
@@ -646,9 +776,9 @@ const DriverApp = () => {
         </div>
       )}
 
-      {/* Main 3-State Console */}
+      {/* Main 24/7 iBeacon Console */}
       <div className="w-full max-w-md bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-2xl flex flex-col items-center space-y-5 my-auto">
-        {/* State Machine Banner */}
+        {/* State Banner */}
         <div className={`w-full rounded-xl p-3.5 border ${meta.badgeCls}`}>
           <div className="flex items-center justify-between gap-2 mb-1">
             <span className="text-[10px] font-mono font-extrabold uppercase tracking-wider flex items-center gap-1.5">
@@ -661,61 +791,59 @@ const DriverApp = () => {
           <div className="text-[11px] opacity-90 mt-0.5">{meta.subtitle}</div>
         </div>
 
-        {/* Vehicle & Shift End Selector */}
-        <div className="w-full space-y-3">
-          <div>
-            <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-              ATANAN ARAÇ / PLAKA (QR EŞLEŞTİRME)
+        {/* Vehicle Picker (Allows live handoff to another vehicle!) */}
+        <div className="w-full space-y-2.5">
+          <div className="flex items-center justify-between">
+            <label className="block text-[11px] font-semibold text-slate-400">
+              EŞLEŞTİRİLEN ARAÇ / PLAKA (7/24)
             </label>
-            <select
-              value={vehicleId}
-              onChange={(e) => {
-                const id = Number(e.target.value)
+            <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded-full">
+              SAAT SINIRI YOK
+            </span>
+          </div>
+
+          <select
+            value={vehicleId}
+            onChange={(e) => {
+              const id = Number(e.target.value)
+              if (isPairedActive) {
+                handleSwitchVehicle(id)
+              } else {
                 setVehicleId(id)
                 const v = vehicles.find((item) => item.id === id)
                 if (v) setSelectedPlate(v.plate)
-              }}
-              disabled={isShiftRunning}
-              className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-emerald-400 font-mono text-base font-bold focus:outline-none focus:border-emerald-500 disabled:opacity-60"
+              }
+            }}
+            className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-emerald-400 font-mono text-base font-bold focus:outline-none focus:border-emerald-500"
+          >
+            {(Array.isArray(vehicles) ? vehicles : []).map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.plate || '-'} - {v.brand || ''} {v.model || ''}
+              </option>
+            ))}
+          </select>
+
+          {isPairedActive && (
+            <p className="text-[10px] text-slate-400">
+              Farklı bir araç seçtiğinizde veya başka aracın QR kodunu okuttuğunuzda önceki araç
+              oturumu otomatik park kilidiyle kapatılıp yeni araca geçilir.
+            </p>
+          )}
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handlePairBeacon}
+              className="flex-1 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-xs font-bold transition-colors"
             >
-              {(Array.isArray(vehicles) ? vehicles : []).map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.plate || '-'} - {v.brand || ''} {v.model || ''}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5">
-            <div>
-              <label className="block text-[10px] font-semibold text-slate-400 mb-1">
-                OTOMATİK MESAİ BİTİŞİ
-              </label>
-              <input
-                type="time"
-                value={shiftEndTime}
-                onChange={(e) => setShiftEndTime(e.target.value)}
-                disabled={isShiftRunning}
-                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-emerald-500 disabled:opacity-60"
-              />
-            </div>
-
-            <div className="flex flex-col justify-end">
-              <button
-                type="button"
-                onClick={handlePairBeacon}
-                disabled={isShiftRunning}
-                className="w-full py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-sky-300 text-xs font-bold transition-colors"
-              >
-                {pairedBeacon ? 'Beacon Değiştir' : 'BLE Beacon Eşleştir'}
-              </button>
-            </div>
+              {pairedBeacon ? 'iBeacon Değiştir' : 'Araç iBeacon Eşleştir'}
+            </button>
           </div>
 
           {pairedBeacon && (
             <div className="flex items-center justify-between text-[11px] px-3 py-2 rounded-xl bg-slate-950 border border-slate-800">
               <span className="text-slate-400 truncate">
-                Beacon: <b className="text-slate-200">{pairedBeacon.name}</b>
+                iBeacon: <b className="text-slate-200">{pairedBeacon.name}</b>
               </span>
               <span className="font-mono text-emerald-400 shrink-0 ml-2">
                 {lastRssi != null ? `${lastRssi} dBm` : pairedBeacon.platform}
@@ -730,7 +858,7 @@ const DriverApp = () => {
           )}
         </div>
 
-        {/* Speedometer / Parked Lock Circle */}
+        {/* Speedometer / Parked Lock Indicator */}
         <div
           className={`flex flex-col items-center justify-center bg-slate-950 rounded-full w-44 h-44 border-4 shadow-inner relative transition-all ${meta.ringCls}`}
         >
@@ -741,7 +869,7 @@ const DriverApp = () => {
                 GPS GÖNDERİMİ KAPALI
               </span>
               <span className="text-[10px] text-amber-300/80 font-mono mt-1">
-                Beacon bekleniyor...
+                7/24 iBeacon bekleniyor...
               </span>
             </>
           ) : (
@@ -750,7 +878,7 @@ const DriverApp = () => {
                 {Number(speed || 0).toFixed(0)}
               </span>
               <span className="text-xs text-slate-400 font-bold mt-0.5">KM / S</span>
-              {isShiftRunning && (
+              {isPairedActive && (
                 <span className="mt-2 text-[10px] text-emerald-400 font-mono px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30">
                   Sinyal Zaman Aşımı: {beaconCountdownSec}s
                 </span>
@@ -759,26 +887,25 @@ const DriverApp = () => {
           )}
         </div>
 
-        {/* Locked Park Location Info in STANDBY_PARKED */}
+        {/* Locked Park Location Info */}
         {machineState === BEACON_STATES.STANDBY_PARKED && (
           <div className="w-full text-xs bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 space-y-1">
             <div className="font-bold text-amber-300">
-              Araç Park Konumu Kilitlendi (Fabrika Bekleme Modu)
+              Sabit Park Noktası Kilitlendi (7/24 Bekleme)
             </div>
             <div className="text-[11px] text-slate-300">
-              Fabrika içinde yürüseniz veya kendi aracınıza binseniz bile GPS gönderilmez.
-              Aracınıza geri bindiğinizde BLE Beacon yakalanır ve takip otomatik devam eder.
+              Gece veya gündüz saat sınırı olmadan bekleme sürer; GPS gönderilmez. Araca
+              yaklaştığınızda iBeacon algılanır ve takip otomatik devam eder.
             </div>
             {lockedParkCoords && (
               <div className="text-[10px] font-mono text-amber-200/80 pt-1">
-                Kilitli Konum: {Number(lockedParkCoords.latitude || 0).toFixed(5)},{' '}
+                Kilitli Park: {Number(lockedParkCoords.latitude || 0).toFixed(5)},{' '}
                 {Number(lockedParkCoords.longitude || 0).toFixed(5)}
               </div>
             )}
           </div>
         )}
 
-        {/* Offline Buffer Indicator */}
         {bufferCount > 0 && (
           <div className="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/30 px-3 py-1.5 rounded-lg">
             Kör nokta tamponunda <b>{bufferCount}</b> konum bekliyor...
@@ -786,33 +913,33 @@ const DriverApp = () => {
         )}
 
         {/* Primary Action Button */}
-        {!isShiftRunning ? (
+        {!isPairedActive ? (
           <button
             type="button"
-            onClick={handleStartShift}
+            onClick={handleStartTracking}
             className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-extrabold rounded-xl shadow-lg transition-all text-base tracking-wider"
           >
-            VARDİYAYI BAŞLAT (BLE + GPS)
+            7/24 iBEACON TAKİBİNİ BAŞLAT
           </button>
         ) : (
           <button
             type="button"
-            onClick={() => endShiftCompletely('Mesai şoför tarafından sonlandırıldı.')}
-            className="w-full py-3.5 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-extrabold rounded-xl shadow-lg transition-all text-base tracking-wider"
+            onClick={() => endPairingCompletely('Araç eşleşmesi sürücü tarafından kapatıldı.')}
+            className="w-full py-3.5 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-extrabold rounded-xl shadow-lg transition-all text-sm tracking-wider"
           >
-            MESAİYİ BİTİR (EŞLEŞMEYİ KAPAT)
+            ARAÇ EŞLEŞMESİNİ KAPAT
           </button>
         )}
 
-        {/* Collapsible Field / Browser Beacon State Test Controls */}
-        {isShiftRunning && (
+        {/* Field / Browser iBeacon Region Test Controls */}
+        {isPairedActive && (
           <div className="w-full border-t border-slate-800 pt-3">
             <button
               type="button"
               onClick={() => setShowTestControls((prev) => !prev)}
               className="w-full text-[11px] text-slate-400 hover:text-slate-200 flex items-center justify-between"
             >
-              <span>BLE Beacon Durum Testi (Simülasyon)</span>
+              <span>iBeacon didEnter / didExit Testi</span>
               <span>{showTestControls ? '▲' : '▼'}</span>
             </button>
 
@@ -822,38 +949,38 @@ const DriverApp = () => {
                   type="button"
                   onClick={() => {
                     setVirtualBeaconPresent(false)
-                    appendLog('Test: Beacon sinyali kesildi (45 sn geri sayım başladı)...')
+                    appendLog('Test: iBeacon sinyali kesildi (45 sn geri sayım başladı)...')
                   }}
                   className="py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 text-xs font-semibold border border-slate-700"
                 >
-                  Beacon Sinyalini Kes (45sn Geri Say)
+                  Sinyali Kes (45sn Geri Say)
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     setVirtualBeaconPresent(false)
-                    enterStandbyParked()
+                    enterStandbyParked('didExitRegion (Test)')
                   }}
                   className="py-2 px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold border border-amber-500/30"
                 >
-                  45sn Atla → DURUM B (Fabrikada Park Modu)
+                  didExitRegion → DURUM B (Park Kilidi)
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     setVirtualBeaconPresent(true)
-                    onBeaconDetected({ rssi: -52 })
+                    onBeaconDetected({ rssi: -50 }, true)
                   }}
                   className="py-2 px-3 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 text-xs font-semibold border border-sky-500/30"
                 >
-                  Beacon Yakala → DURUM C (Araca Bin / AUTO_RESUME)
+                  didEnterRegion → DURUM C (AUTO_RESUME)
                 </button>
               </div>
             )}
           </div>
         )}
 
-        {/* State Transition Log */}
+        {/* Transition Log */}
         {eventLog.length > 0 && (
           <div className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 max-h-28 overflow-y-auto space-y-1">
             {eventLog.map((item) => (
@@ -868,13 +995,8 @@ const DriverApp = () => {
 
       {/* Footer Info */}
       <div className="text-center text-[11px] text-slate-500">
-        Wake Lock: {wakeLockActive ? 'Aktif 🔒' : 'Devre Dışı 🔓'} | Mod:{' '}
-        {usingCapacitor
-          ? 'Capacitor Native (BLE + BG GPS)'
-          : isWebBluetoothSupported()
-            ? 'PWA Web Bluetooth'
-            : 'HTML5 Web'}{' '}
-        | Bitiş: {shiftEndTime} | Hız: {Number(speed || 0).toFixed(0)} km/s
+        Wake Lock: {wakeLockActive ? 'Aktif 🔒' : 'Devre Dışı 🔓'} | Platform: {getPlatformLabel()}{' '}
+        | Hız: {Number(speed || 0).toFixed(0)} km/s
       </div>
     </div>
   )

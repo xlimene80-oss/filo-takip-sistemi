@@ -12,6 +12,7 @@
   "dependencies": {
     "@capacitor-community/bluetooth-le": "^7.3.2",
     "@capacitor/cli": "^9.1.0",
+    "@capacitor/ios": "^7.6.11",
     "leaflet": "^1.9.4",
     "qrcode.react": "^4.2.0",
     "react": "^19.3.1",

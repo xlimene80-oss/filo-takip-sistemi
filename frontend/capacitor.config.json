@@ -6,14 +6,18 @@
   "plugins": {
     "BluetoothLe": {
       "displayStrings": {
-        "scanning": "Araç BLE Beacon sinyali taranıyor...",
+        "scanning": "Araç BLE iBeacon sinyali taranıyor...",
         "cancel": "İptal",
-        "availableDevices": "Yakındaki Araç Beaconları",
-        "noDeviceFound": "Araç Beacon cihazı bulunamadı"
+        "availableDevices": "Yakındaki Araç iBeacon Cihazları",
+        "noDeviceFound": "Araç iBeacon cihazı bulunamadı"
       }
     }
   },
   "android": {
     "allowMixedContent": true
+  },
+  "ios": {
+    "contentInset": "automatic",
+    "allowsLinkPreview": false
   }
 }
