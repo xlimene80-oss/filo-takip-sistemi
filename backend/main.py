@@ -87,9 +87,13 @@ class VehicleCreate(BaseModel):
     year: int = Field(..., ge=1950, le=2100)
     status: str = Field(default="offline")
     speed_limit: float = Field(default=110.0, ge=10.0, le=300.0)
+    total_odometer_km: float = Field(default=0.0, ge=0.0, le=10_000_000.0)
+    next_maintenance_km: Optional[float] = Field(default=15000.0, ge=0.0, le=10_000_000.0)
+    fuel_consumption_per_100km: float = Field(default=8.5, ge=1.0, le=100.0)
     inspection_date: Optional[date] = None
     insurance_date: Optional[date] = None
-    next_maintenance_km: Optional[int] = Field(default=None, ge=0, le=5_000_000)
+    inspection_expiry_date: Optional[date] = None
+    insurance_expiry_date: Optional[date] = None
 
     @field_validator("plate", "brand", "model")
     @classmethod
@@ -112,7 +116,7 @@ class VehicleCreate(BaseModel):
             raise ValueError(f"Geçersiz araç durumu. İzin verilenler: {', '.join(sorted(VALID_VEHICLE_STATUSES))}")
         return val
 
-    @field_validator("inspection_date", "insurance_date", mode="before")
+    @field_validator("inspection_date", "insurance_date", "inspection_expiry_date", "insurance_expiry_date", mode="before")
     @classmethod
     def empty_str_to_none_date(cls, v):
         if v == "" or v is None:
@@ -121,7 +125,7 @@ class VehicleCreate(BaseModel):
 
     @field_validator("next_maintenance_km", mode="before")
     @classmethod
-    def empty_str_to_none_int(cls, v):
+    def empty_str_to_none_float(cls, v):
         if v == "" or v is None:
             return None
         return v
@@ -134,9 +138,13 @@ class VehicleUpdate(BaseModel):
     year: Optional[int] = Field(default=None, ge=1950, le=2100)
     status: Optional[str] = None
     speed_limit: Optional[float] = Field(default=None, ge=10.0, le=300.0)
+    total_odometer_km: Optional[float] = Field(default=None, ge=0.0, le=10_000_000.0)
+    next_maintenance_km: Optional[float] = Field(default=None, ge=0.0, le=10_000_000.0)
+    fuel_consumption_per_100km: Optional[float] = Field(default=None, ge=1.0, le=100.0)
     inspection_date: Optional[date] = None
     insurance_date: Optional[date] = None
-    next_maintenance_km: Optional[int] = Field(default=None, ge=0, le=5_000_000)
+    inspection_expiry_date: Optional[date] = None
+    insurance_expiry_date: Optional[date] = None
 
     @field_validator("plate", "brand", "model")
     @classmethod
@@ -163,7 +171,7 @@ class VehicleUpdate(BaseModel):
             raise ValueError(f"Geçersiz araç durumu. İzin verilenler: {', '.join(sorted(VALID_VEHICLE_STATUSES))}")
         return val
 
-    @field_validator("inspection_date", "insurance_date", mode="before")
+    @field_validator("inspection_date", "insurance_date", "inspection_expiry_date", "insurance_expiry_date", mode="before")
     @classmethod
     def empty_str_to_none_date(cls, v):
         if v == "" or v is None:
@@ -172,7 +180,7 @@ class VehicleUpdate(BaseModel):
 
     @field_validator("next_maintenance_km", mode="before")
     @classmethod
-    def empty_str_to_none_int(cls, v):
+    def empty_str_to_none_float(cls, v):
         if v == "" or v is None:
             return None
         return v
@@ -341,9 +349,24 @@ def compute_document_status(target_date: Optional[date]):
     days_left = (target_date - date.today()).days
     if days_left < 0:
         return "expired", days_left
+    if days_left <= 7:
+        return "critical", days_left
     if days_left <= 30:
         return "expiring", days_left
     return "ok", days_left
+
+
+def compute_maintenance_status(total_odometer_km: float, next_maintenance_km: Optional[float]):
+    if next_maintenance_km is None:
+        return "none", None
+    remaining = round(float(next_maintenance_km) - float(total_odometer_km or 0.0), 1)
+    if remaining < 0:
+        return "expired", remaining
+    if remaining <= 500:
+        return "critical", remaining
+    if remaining <= 2000:
+        return "expiring", remaining
+    return "ok", remaining
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -356,11 +379,35 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return r * 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
 
+def accumulate_odometer(
+    vehicle: Vehicle,
+    prev_lat: Optional[float],
+    prev_lng: Optional[float],
+    new_lat: Optional[float],
+    new_lng: Optional[float],
+) -> float:
+    """Computes Haversine delta between consecutive GPS points and adds realistic movement to total_odometer_km."""
+    if prev_lat is None or prev_lng is None or new_lat is None or new_lng is None:
+        return 0.0
+    delta_km = haversine_km(float(prev_lat), float(prev_lng), float(new_lat), float(new_lng))
+    # Ignore micro-jitter (<5m) and impossible single-ping teleports (>50km)
+    if 0.005 <= delta_km <= 50.0:
+        vehicle.total_odometer_km = round(float(vehicle.total_odometer_km or 0.0) + delta_km, 3)
+        return delta_km
+    return 0.0
+
+
 def serialize_vehicle(v: Vehicle) -> dict:
     loc = v.live_location
     driver = v.driver
-    insp_status, insp_days = compute_document_status(v.inspection_date)
-    ins_status, ins_days = compute_document_status(v.insurance_date)
+    insp_dt = v.inspection_expiry_date or v.inspection_date
+    ins_dt = v.insurance_expiry_date or v.insurance_date
+    insp_status, insp_days = compute_document_status(insp_dt)
+    ins_status, ins_days = compute_document_status(ins_dt)
+    odo_km = round(float(v.total_odometer_km or 0.0), 2)
+    next_maint = round(float(v.next_maintenance_km), 1) if v.next_maintenance_km is not None else None
+    maint_status, maint_remaining = compute_maintenance_status(odo_km, next_maint)
+    fuel_rate = round(float(v.fuel_consumption_per_100km or 8.5), 2)
     return {
         "id": v.id,
         "plate": v.plate,
@@ -369,9 +416,15 @@ def serialize_vehicle(v: Vehicle) -> dict:
         "year": v.year,
         "status": v.status,
         "speed_limit": float(v.speed_limit) if v.speed_limit is not None else 110.0,
-        "inspection_date": v.inspection_date.isoformat() if v.inspection_date else None,
-        "insurance_date": v.insurance_date.isoformat() if v.insurance_date else None,
-        "next_maintenance_km": v.next_maintenance_km,
+        "total_odometer_km": odo_km,
+        "next_maintenance_km": next_maint,
+        "maintenance_remaining_km": maint_remaining,
+        "maintenance_status": maint_status,
+        "fuel_consumption_per_100km": fuel_rate,
+        "inspection_date": insp_dt.isoformat() if insp_dt else None,
+        "insurance_date": ins_dt.isoformat() if ins_dt else None,
+        "inspection_expiry_date": insp_dt.isoformat() if insp_dt else None,
+        "insurance_expiry_date": ins_dt.isoformat() if ins_dt else None,
         "inspection_status": insp_status,
         "inspection_days_left": insp_days,
         "insurance_status": ins_status,
@@ -679,9 +732,11 @@ def step_simulation_once(db: Session, reset_alarms: bool = False) -> List[dict]:
             loc.speed = round(new_speed, 1)
             loc.heading = round((desired_heading + random.uniform(-6.0, 6.0)) % 360.0, 1)
             # Move with dt=12s visual equivalent per 2s tick so movement & geofence crossings are lively in demos
-            new_lat, new_lng = _move_geo_point(float(loc.latitude), float(loc.longitude), loc.speed, loc.heading, 12.0)
+            old_lat, old_lng = float(loc.latitude), float(loc.longitude)
+            new_lat, new_lng = _move_geo_point(old_lat, old_lng, loc.speed, loc.heading, 12.0)
             loc.latitude = max(36.98, min(37.18, new_lat))
             loc.longitude = max(37.30, min(37.56, new_lng))
+            accumulate_odometer(v, old_lat, old_lng, loc.latitude, loc.longitude)
 
         loc.last_updated = now
 
@@ -979,6 +1034,8 @@ async def receive_tracking_ping(
 
     if lat is not None and lng is not None:
         if current_loc:
+            if not is_park_event and payload.accuracy <= 30:
+                accumulate_odometer(vehicle, current_loc.latitude, current_loc.longitude, lat, lng)
             current_loc.latitude = lat
             current_loc.longitude = lng
             current_loc.speed = effective_speed
@@ -1205,9 +1262,17 @@ async def receive_location_batch(
                     "alert": serialize_alert(alert),
                 })
 
-        # 5. Update or insert LiveLocation
+        # 5. Update or insert LiveLocation & accumulate Haversine odometer KM
         now = datetime.utcnow()
         if current_loc:
+            if update.ignition:
+                accumulate_odometer(
+                    vehicle,
+                    current_loc.latitude,
+                    current_loc.longitude,
+                    update.latitude,
+                    update.longitude,
+                )
             current_loc.latitude = update.latitude
             current_loc.longitude = update.longitude
             current_loc.speed = update.speed
@@ -1403,6 +1468,8 @@ async def create_vehicle(
             detail=f"'{payload.plate}' plakalı araç zaten kayıtlı.",
         )
 
+    insp_dt = payload.inspection_expiry_date or payload.inspection_date
+    ins_dt = payload.insurance_expiry_date or payload.insurance_date
     vehicle = Vehicle(
         plate=payload.plate,
         brand=payload.brand,
@@ -1410,9 +1477,13 @@ async def create_vehicle(
         year=payload.year,
         status=payload.status,
         speed_limit=payload.speed_limit,
-        inspection_date=payload.inspection_date,
-        insurance_date=payload.insurance_date,
+        total_odometer_km=payload.total_odometer_km,
         next_maintenance_km=payload.next_maintenance_km,
+        fuel_consumption_per_100km=payload.fuel_consumption_per_100km,
+        inspection_date=insp_dt,
+        insurance_date=ins_dt,
+        inspection_expiry_date=insp_dt,
+        insurance_expiry_date=ins_dt,
     )
     db.add(vehicle)
     db.commit()
@@ -1461,10 +1532,26 @@ async def update_vehicle(
         vehicle.status = payload.status
     if payload.speed_limit is not None:
         vehicle.speed_limit = payload.speed_limit
-    if "inspection_date" in payload.model_fields_set:
-        vehicle.inspection_date = payload.inspection_date
-    if "insurance_date" in payload.model_fields_set:
-        vehicle.insurance_date = payload.insurance_date
+    if payload.total_odometer_km is not None:
+        vehicle.total_odometer_km = payload.total_odometer_km
+    if payload.fuel_consumption_per_100km is not None:
+        vehicle.fuel_consumption_per_100km = payload.fuel_consumption_per_100km
+    if "inspection_expiry_date" in payload.model_fields_set or "inspection_date" in payload.model_fields_set:
+        insp_val = (
+            payload.inspection_expiry_date
+            if "inspection_expiry_date" in payload.model_fields_set
+            else payload.inspection_date
+        )
+        vehicle.inspection_expiry_date = insp_val
+        vehicle.inspection_date = insp_val
+    if "insurance_expiry_date" in payload.model_fields_set or "insurance_date" in payload.model_fields_set:
+        ins_val = (
+            payload.insurance_expiry_date
+            if "insurance_expiry_date" in payload.model_fields_set
+            else payload.insurance_date
+        )
+        vehicle.insurance_expiry_date = ins_val
+        vehicle.insurance_date = ins_val
     if "next_maintenance_km" in payload.model_fields_set:
         vehicle.next_maintenance_km = payload.next_maintenance_km
 
@@ -1738,11 +1825,12 @@ async def get_stats(
     maintenance_warnings = 0
     expired_docs = 0
     for v in vehicles:
-        insp_status, _ = compute_document_status(v.inspection_date)
-        ins_status, _ = compute_document_status(v.insurance_date)
-        if insp_status == "expired" or ins_status == "expired":
+        insp_status, _ = compute_document_status(v.inspection_expiry_date or v.inspection_date)
+        ins_status, _ = compute_document_status(v.insurance_expiry_date or v.insurance_date)
+        maint_status, _ = compute_maintenance_status(v.total_odometer_km or 0.0, v.next_maintenance_km)
+        if insp_status in ("expired", "critical") or ins_status in ("expired", "critical") or maint_status in ("expired", "critical"):
             expired_docs += 1
-        if insp_status in ("expired", "expiring") or ins_status in ("expired", "expiring"):
+        if insp_status in ("expired", "critical", "expiring") or ins_status in ("expired", "critical", "expiring") or maint_status in ("expired", "critical", "expiring"):
             maintenance_warnings += 1
 
     return {
@@ -1758,6 +1846,285 @@ async def get_stats(
 
 
 # --- Reports API (JWT Protected) ---
+
+def _detect_route_stops(records: List[HistoryRoute], min_stop_minutes: float = 5.0) -> List[dict]:
+    """Detects stationary stop clusters (>5 minutes with speed < 3 km/h or within 40m radius)."""
+    stops = []
+    if len(records) < 2:
+        return stops
+
+    cluster_start = None
+    cluster_end = None
+    anchor_lat = None
+    anchor_lng = None
+
+    def flush_cluster():
+        nonlocal cluster_start, cluster_end, anchor_lat, anchor_lng
+        if cluster_start and cluster_end and cluster_start.recorded_at and cluster_end.recorded_at:
+            dur_min = (cluster_end.recorded_at - cluster_start.recorded_at).total_seconds() / 60.0
+            if dur_min > min_stop_minutes:
+                stops.append({
+                    "latitude": anchor_lat,
+                    "longitude": anchor_lng,
+                    "start_time": cluster_start.recorded_at.isoformat(),
+                    "end_time": cluster_end.recorded_at.isoformat(),
+                    "duration_minutes": round(dur_min, 1),
+                })
+        cluster_start = None
+        cluster_end = None
+        anchor_lat = None
+        anchor_lng = None
+
+    for rec in records:
+        if rec.latitude is None or rec.longitude is None or rec.recorded_at is None:
+            continue
+        spd = float(rec.speed or 0.0)
+        is_stationary = spd < 3.0
+        if cluster_start is None:
+            if is_stationary:
+                cluster_start = rec
+                cluster_end = rec
+                anchor_lat = float(rec.latitude)
+                anchor_lng = float(rec.longitude)
+        else:
+            dist_from_anchor = haversine_km(anchor_lat, anchor_lng, float(rec.latitude), float(rec.longitude))
+            if is_stationary or dist_from_anchor <= 0.04:
+                cluster_end = rec
+            else:
+                flush_cluster()
+
+    flush_cluster()
+    return stops
+
+
+@app.get("/api/reports/route-history")
+async def get_route_history_report(
+    vehicle_id: int = Query(...),
+    start: Optional[str] = Query(default=None),
+    end: Optional[str] = Query(default=None),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    vehicle = (
+        db.query(Vehicle)
+        .options(joinedload(Vehicle.driver), joinedload(Vehicle.live_location))
+        .filter(Vehicle.id == vehicle_id)
+        .first()
+    )
+    if not vehicle:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Araç bulunamadı.")
+
+    now = datetime.utcnow()
+    start_dt = parse_iso_datetime(start, "start") if start else None
+    end_dt = parse_iso_datetime(end, "end") if end else None
+
+    if start_dt is None and end_dt is None:
+        start_dt = now - timedelta(hours=24)
+        end_dt = now
+    elif start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Başlangıç tarihi bitiş tarihinden büyük olamaz.",
+        )
+
+    query = db.query(HistoryRoute).filter(HistoryRoute.vehicle_id == vehicle_id)
+    if start_dt is not None:
+        query = query.filter(HistoryRoute.recorded_at >= start_dt)
+    if end_dt is not None:
+        query = query.filter(HistoryRoute.recorded_at <= end_dt)
+
+    records = query.order_by(HistoryRoute.recorded_at.asc()).limit(5000).all()
+
+    total_distance = 0.0
+    speed_sum = 0.0
+    max_speed = 0.0
+    prev = None
+    points = []
+
+    for rec in records:
+        if rec.latitude is None or rec.longitude is None:
+            continue
+        spd = float(rec.speed or 0.0)
+        speed_sum += spd
+        if spd > max_speed:
+            max_speed = spd
+        if prev is not None:
+            seg = haversine_km(prev.latitude, prev.longitude, rec.latitude, rec.longitude)
+            if 0.005 <= seg <= 50.0:
+                total_distance += seg
+        prev = rec
+        points.append({
+            "latitude": rec.latitude,
+            "longitude": rec.longitude,
+            "speed": round(spd, 1),
+            "recorded_at": rec.recorded_at.isoformat() if rec.recorded_at else None,
+        })
+
+    stops = _detect_route_stops(records, min_stop_minutes=5.0)
+    fuel_rate = float(vehicle.fuel_consumption_per_100km or 8.5)
+    est_fuel = round((total_distance / 100.0) * fuel_rate, 2)
+    total_stop_min = round(sum(s["duration_minutes"] for s in stops), 1)
+
+    return {
+        "vehicle": serialize_vehicle(vehicle),
+        "summary": {
+            "total_points": len(points),
+            "total_distance_km": round(total_distance, 2),
+            "estimated_fuel_liters": est_fuel,
+            "fuel_consumption_per_100km": round(fuel_rate, 2),
+            "avg_speed": round(speed_sum / len(points), 1) if points else 0.0,
+            "max_speed": round(max_speed, 1),
+            "stop_count": len(stops),
+            "total_stop_minutes": total_stop_min,
+        },
+        "stops": stops,
+        "points": points,
+    }
+
+
+@app.get("/api/reports/fleet-summary")
+async def get_fleet_summary_report(
+    start: Optional[str] = Query(default=None),
+    end: Optional[str] = Query(default=None),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    now = datetime.utcnow()
+    start_dt = parse_iso_datetime(start, "start") if start else None
+    end_dt = parse_iso_datetime(end, "end") if end else None
+
+    if start_dt is None and end_dt is None:
+        start_dt = now - timedelta(days=7)
+        end_dt = now
+    elif start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Başlangıç tarihi bitiş tarihinden büyük olamaz.",
+        )
+
+    vehicles = (
+        db.query(Vehicle)
+        .options(joinedload(Vehicle.driver), joinedload(Vehicle.live_location))
+        .order_by(Vehicle.id.asc())
+        .all()
+    )
+
+    hist_query = db.query(HistoryRoute)
+    if start_dt is not None:
+        hist_query = hist_query.filter(HistoryRoute.recorded_at >= start_dt)
+    if end_dt is not None:
+        hist_query = hist_query.filter(HistoryRoute.recorded_at <= end_dt)
+    all_history = hist_query.order_by(HistoryRoute.vehicle_id.asc(), HistoryRoute.recorded_at.asc()).all()
+
+    history_by_vehicle = {}
+    for rec in all_history:
+        history_by_vehicle.setdefault(rec.vehicle_id, []).append(rec)
+
+    window_minutes = max(
+        0.0,
+        ((end_dt or now) - (start_dt or (now - timedelta(days=7)))).total_seconds() / 60.0,
+    )
+
+    rows = []
+    fleet_total_km = 0.0
+    fleet_total_fuel = 0.0
+    fleet_driving_min = 0.0
+    fleet_parked_min = 0.0
+    warning_count = 0
+
+    for v in vehicles:
+        recs = history_by_vehicle.get(v.id, [])
+        dist_km = 0.0
+        driving_min = 0.0
+        parked_min = 0.0
+        max_spd = 0.0
+        spd_sum = 0.0
+
+        prev = None
+        for rec in recs:
+            spd = float(rec.speed or 0.0)
+            spd_sum += spd
+            if spd > max_spd:
+                max_spd = spd
+            if prev is not None and rec.latitude is not None and rec.longitude is not None and prev.latitude is not None and prev.longitude is not None:
+                seg = haversine_km(prev.latitude, prev.longitude, rec.latitude, rec.longitude)
+                if 0.005 <= seg <= 50.0:
+                    dist_km += seg
+                if rec.recorded_at and prev.recorded_at:
+                    dt_min = (rec.recorded_at - prev.recorded_at).total_seconds() / 60.0
+                    if 0 < dt_min <= 15.0:
+                        if spd >= 3.0 or float(prev.speed or 0.0) >= 3.0:
+                            driving_min += dt_min
+                        else:
+                            parked_min += dt_min
+            prev = rec
+
+        if parked_min == 0.0 and window_minutes > 0:
+            parked_min = max(0.0, window_minutes - driving_min)
+
+        v_info = serialize_vehicle(v)
+        fuel_rate = float(v_info["fuel_consumption_per_100km"] or 8.5)
+        est_fuel = round((dist_km / 100.0) * fuel_rate, 2)
+
+        statuses = (
+            v_info["inspection_status"],
+            v_info["insurance_status"],
+            v_info["maintenance_status"],
+        )
+        has_critical = any(s in ("expired", "critical") for s in statuses)
+        has_warning = has_critical or any(s == "expiring" for s in statuses)
+        if has_warning:
+            warning_count += 1
+
+        fleet_total_km += dist_km
+        fleet_total_fuel += est_fuel
+        fleet_driving_min += driving_min
+        fleet_parked_min += parked_min
+
+        rows.append({
+            "vehicle_id": v.id,
+            "plate": v.plate,
+            "brand": v.brand,
+            "model": v.model,
+            "driver": v_info["driver"] or "-",
+            "status": v.status,
+            "period_distance_km": round(dist_km, 2),
+            "total_odometer_km": v_info["total_odometer_km"],
+            "fuel_consumption_per_100km": fuel_rate,
+            "estimated_fuel_liters": est_fuel,
+            "driving_minutes": round(driving_min, 1),
+            "parked_minutes": round(parked_min, 1),
+            "avg_speed": round(spd_sum / len(recs), 1) if recs else 0.0,
+            "max_speed": round(max_spd, 1),
+            "next_maintenance_km": v_info["next_maintenance_km"],
+            "maintenance_remaining_km": v_info["maintenance_remaining_km"],
+            "maintenance_status": v_info["maintenance_status"],
+            "insurance_expiry_date": v_info["insurance_expiry_date"],
+            "insurance_days_left": v_info["insurance_days_left"],
+            "insurance_status": v_info["insurance_status"],
+            "inspection_expiry_date": v_info["inspection_expiry_date"],
+            "inspection_days_left": v_info["inspection_days_left"],
+            "inspection_status": v_info["inspection_status"],
+            "has_warning": has_warning,
+            "has_critical": has_critical,
+        })
+
+    return {
+        "period": {
+            "start": start_dt.isoformat() if start_dt else None,
+            "end": end_dt.isoformat() if end_dt else None,
+        },
+        "totals": {
+            "vehicle_count": len(rows),
+            "total_distance_km": round(fleet_total_km, 2),
+            "total_fuel_liters": round(fleet_total_fuel, 2),
+            "total_driving_minutes": round(fleet_driving_min, 1),
+            "total_parked_minutes": round(fleet_parked_min, 1),
+            "warning_vehicles_count": warning_count,
+        },
+        "vehicles": rows,
+    }
+
 
 @app.get("/api/reports/route")
 async def get_route_report(

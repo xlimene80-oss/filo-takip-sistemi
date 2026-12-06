@@ -25,9 +25,13 @@ class Vehicle(Base):
     year = Column(Integer)
     status = Column(String, default="active")  # active, idle, offline, stopped, alarm
     speed_limit = Column(Float, default=110.0)
-    inspection_date = Column(Date, nullable=True)  # Muayene Bitiş Tarihi
-    insurance_date = Column(Date, nullable=True)  # Sigorta/Kasko Bitiş Tarihi
-    next_maintenance_km = Column(Integer, nullable=True)  # Sonraki Bakım KM
+    total_odometer_km = Column(Float, default=0.0)
+    next_maintenance_km = Column(Float, nullable=True, default=15000.0)
+    fuel_consumption_per_100km = Column(Float, default=8.5)
+    inspection_date = Column(Date, nullable=True)  # Legacy alias for Muayene Bitiş Tarihi
+    insurance_date = Column(Date, nullable=True)  # Legacy alias for Sigorta Bitiş Tarihi
+    inspection_expiry_date = Column(Date, nullable=True)  # Muayene Bitiş Tarihi
+    insurance_expiry_date = Column(Date, nullable=True)  # Sigorta/Kasko Bitiş Tarihi
     created_at = Column(DateTime, default=datetime.utcnow)
 
     driver = relationship("Driver", back_populates="vehicle", uselist=False)

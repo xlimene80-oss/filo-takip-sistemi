@@ -18,9 +18,11 @@ const emptyForm = {
   year: new Date().getFullYear(),
   status: 'offline',
   speed_limit: 110,
+  total_odometer_km: 0,
+  fuel_consumption_per_100km: 8.5,
   inspection_date: '',
   insurance_date: '',
-  next_maintenance_km: '',
+  next_maintenance_km: 15000,
 }
 
 const renderDocBadge = (label, status, daysLeft, dateStr) => {
@@ -28,6 +30,13 @@ const renderDocBadge = (label, status, daysLeft, dateStr) => {
     return (
       <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-bold rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/50">
         {label} Süresi Doldu
+      </span>
+    )
+  }
+  if (status === 'critical') {
+    return (
+      <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-bold rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/50 animate-pulse">
+        {label} Kritik ({daysLeft} gün)
       </span>
     )
   }
@@ -78,8 +87,9 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
       (statusFilter === 'offline'
         ? v.status === 'offline' || v.status === 'stopped'
         : statusFilter === 'doc_warning'
-          ? ['expired', 'expiring'].includes(v.inspection_status) ||
-            ['expired', 'expiring'].includes(v.insurance_status)
+          ? ['expired', 'critical', 'expiring'].includes(v.inspection_status) ||
+            ['expired', 'critical', 'expiring'].includes(v.insurance_status) ||
+            ['expired', 'critical', 'expiring'].includes(v.maintenance_status)
           : v.status === statusFilter)
     return matchesQuery && matchesStatus
   })
@@ -100,8 +110,10 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
       year: v.year || new Date().getFullYear(),
       status: v.status || 'offline',
       speed_limit: v.speed_limit != null ? v.speed_limit : 110,
-      inspection_date: v.inspection_date || '',
-      insurance_date: v.insurance_date || '',
+      total_odometer_km: v.total_odometer_km != null ? v.total_odometer_km : 0,
+      fuel_consumption_per_100km: v.fuel_consumption_per_100km != null ? v.fuel_consumption_per_100km : 8.5,
+      inspection_date: v.inspection_expiry_date || v.inspection_date || '',
+      insurance_date: v.insurance_expiry_date || v.insurance_date || '',
       next_maintenance_km: v.next_maintenance_km != null ? String(v.next_maintenance_km) : '',
     })
     setError('')
@@ -120,8 +132,10 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
         year: Number(form.year),
         status: form.status,
         speed_limit: Number(form.speed_limit || 110),
-        inspection_date: form.inspection_date || null,
-        insurance_date: form.insurance_date || null,
+        total_odometer_km: Number(form.total_odometer_km || 0),
+        fuel_consumption_per_100km: Number(form.fuel_consumption_per_100km || 8.5),
+        inspection_expiry_date: form.inspection_date || null,
+        insurance_expiry_date: form.insurance_date || null,
         next_maintenance_km:
           form.next_maintenance_km === '' ? null : Number(form.next_maintenance_km),
       }
@@ -697,18 +711,49 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                   </div>
                 </div>
 
-                <div className="mt-3">
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">
-                    Sonraki Bakım KM
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    placeholder="Örn. 120000"
-                    value={form.next_maintenance_km}
-                    onChange={(e) => setForm({ ...form, next_maintenance_km: e.target.value })}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white font-mono focus:outline-none focus:border-emerald-500"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-400 mb-1">
+                      Toplam KM
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      value={form.total_odometer_km}
+                      onChange={(e) => setForm({ ...form, total_odometer_km: e.target.value })}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-400 mb-1">
+                      Sonraki Bakım KM
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      placeholder="15000"
+                      value={form.next_maintenance_km}
+                      onChange={(e) => setForm({ ...form, next_maintenance_km: e.target.value })}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-400 mb-1">
+                      Yakıt (L/100km)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="1"
+                      max="100"
+                      value={form.fuel_consumption_per_100km}
+                      onChange={(e) =>
+                        setForm({ ...form, fuel_consumption_per_100km: e.target.value })
+                      }
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
                 </div>
               </div>
 

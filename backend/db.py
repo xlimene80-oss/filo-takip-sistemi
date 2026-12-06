@@ -33,6 +33,8 @@ def run_safe_migrations():
     is_postgres = engine.dialect.name == "postgresql"
 
     bool_true = "TRUE" if is_postgres else "1"
+    float_type = "DOUBLE PRECISION" if is_postgres else "FLOAT"
+
     migrations = {
         "users": [
             ("email", "VARCHAR(255)"),
@@ -40,10 +42,14 @@ def run_safe_migrations():
             ("is_active", f"BOOLEAN DEFAULT {bool_true}"),
         ],
         "vehicles": [
-            ("speed_limit", "FLOAT DEFAULT 110.0"),
+            ("speed_limit", f"{float_type} DEFAULT 110.0"),
+            ("total_odometer_km", f"{float_type} DEFAULT 0.0"),
+            ("next_maintenance_km", f"{float_type} DEFAULT 15000.0"),
+            ("fuel_consumption_per_100km", f"{float_type} DEFAULT 8.5"),
             ("inspection_date", "DATE"),
             ("insurance_date", "DATE"),
-            ("next_maintenance_km", "INTEGER"),
+            ("inspection_expiry_date", "DATE"),
+            ("insurance_expiry_date", "DATE"),
         ],
     }
 
@@ -53,12 +59,41 @@ def run_safe_migrations():
                 continue
             current_cols = {c["name"] for c in inspector.get_columns(table_name)}
             for col_name, col_ddl in columns:
-                if col_name not in current_cols:
+                if is_postgres:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_ddl}")
+                    )
+                elif col_name not in current_cols:
                     conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}"))
 
-        # Ensure existing vehicles have a default speed_limit if NULL
         if "vehicles" in existing_tables:
             conn.execute(text("UPDATE vehicles SET speed_limit = 110.0 WHERE speed_limit IS NULL"))
+            conn.execute(text("UPDATE vehicles SET total_odometer_km = 0.0 WHERE total_odometer_km IS NULL"))
+            conn.execute(text("UPDATE vehicles SET fuel_consumption_per_100km = 8.5 WHERE fuel_consumption_per_100km IS NULL"))
+            conn.execute(
+                text(
+                    "UPDATE vehicles SET insurance_expiry_date = insurance_date "
+                    "WHERE insurance_expiry_date IS NULL AND insurance_date IS NOT NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE vehicles SET inspection_expiry_date = inspection_date "
+                    "WHERE inspection_expiry_date IS NULL AND inspection_date IS NOT NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE vehicles SET insurance_date = insurance_expiry_date "
+                    "WHERE insurance_date IS NULL AND insurance_expiry_date IS NOT NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE vehicles SET inspection_date = inspection_expiry_date "
+                    "WHERE inspection_date IS NULL AND inspection_expiry_date IS NOT NULL"
+                )
+            )
         if "users" in existing_tables:
             conn.execute(text(f"UPDATE users SET is_active = {bool_true} WHERE is_active IS NULL"))
 

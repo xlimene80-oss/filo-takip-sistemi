@@ -8,7 +8,8 @@ import ActivityLog from './components/ActivityLog'
 import VehiclesManager from './components/VehiclesManager'
 import DriversManager from './components/DriversManager'
 import GeofencesManager from './components/GeofencesManager'
-import ReportsManager from './components/ReportsManager'
+import RouteAndReportsManager from './components/RouteAndReportsManager'
+import MaintenanceManager from './components/MaintenanceManager'
 import LandingPage from './components/LandingPage'
 import LoginPage from './components/LoginPage'
 import { API_URL, WS_URL } from './config'
@@ -58,8 +59,13 @@ const NAV_TABS = [
   },
   {
     id: 'reports',
-    label: 'Raporlar',
+    label: 'Güzergah & Raporlar',
     icon: 'M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z',
+  },
+  {
+    id: 'maintenance',
+    label: 'Bakım & Poliçe',
+    icon: 'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z',
   },
 ]
 
@@ -432,14 +438,15 @@ function App() {
     }
   }
 
-  // Vehicles with expiring (<30 days) or expired inspection/insurance
+  // Vehicles with expiring (<30 days), critical (<7 days), or expired inspection/insurance/maintenance
   const maintenanceAlertVehicles = useMemo(() => {
     const safe = Array.isArray(vehicles) ? vehicles : []
     return safe.filter(
       (v) =>
         v &&
-        (['expired', 'expiring'].includes(v.inspection_status) ||
-          ['expired', 'expiring'].includes(v.insurance_status))
+        (['expired', 'critical', 'expiring'].includes(v.inspection_status) ||
+          ['expired', 'critical', 'expiring'].includes(v.insurance_status) ||
+          ['expired', 'critical', 'expiring'].includes(v.maintenance_status))
     )
   }, [vehicles])
 
@@ -526,8 +533,8 @@ function App() {
                 </svg>
                 <span>{tab.label}</span>
               </span>
-              {tab.id === 'vehicles' && maintenanceAlertVehicles.length > 0 && (
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+              {tab.id === 'maintenance' && maintenanceAlertVehicles.length > 0 && (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40">
                   {maintenanceAlertVehicles.length}
                 </span>
               )}
@@ -700,21 +707,29 @@ function App() {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-bold text-amber-300">Evrak / Bakım Uyarıları:</span>
                         {maintenanceAlertVehicles.slice(0, 4).map((v) => {
-                          const expired =
-                            v.inspection_status === 'expired' || v.insurance_status === 'expired'
+                          const urgent =
+                            ['expired', 'critical'].includes(v.inspection_status) ||
+                            ['expired', 'critical'].includes(v.insurance_status) ||
+                            ['expired', 'critical'].includes(v.maintenance_status)
                           const label =
                             v.inspection_status === 'expired'
                               ? 'Muayene Doldu'
                               : v.insurance_status === 'expired'
                                 ? 'Sigorta Doldu'
-                                : v.inspection_status === 'expiring'
+                                : v.inspection_status === 'critical'
                                   ? `Muayene (${v.inspection_days_left}g)`
-                                  : `Sigorta (${v.insurance_days_left}g)`
+                                  : v.insurance_status === 'critical'
+                                    ? `Sigorta (${v.insurance_days_left}g)`
+                                    : v.maintenance_status === 'expired' || v.maintenance_status === 'critical'
+                                      ? `Bakım KM`
+                                      : v.inspection_status === 'expiring'
+                                        ? `Muayene (${v.inspection_days_left}g)`
+                                        : `Sigorta (${v.insurance_days_left}g)`
                           return (
                             <span
                               key={v.id}
                               className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                                expired
+                                urgent
                                   ? 'bg-rose-500/20 text-rose-300 border-rose-500/50'
                                   : 'bg-amber-500/20 text-amber-200 border-amber-500/40'
                               }`}
@@ -731,10 +746,10 @@ function App() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => setActiveTab('vehicles')}
+                        onClick={() => setActiveTab('maintenance')}
                         className="text-amber-300 hover:text-amber-200 font-bold underline shrink-0"
                       >
-                        Araçları İncele →
+                        Bakım &amp; Poliçe →
                       </button>
                     </div>
                   )}
@@ -790,7 +805,11 @@ function App() {
             <GeofencesManager geofences={geofences} onRefresh={fetchGeofences} />
           )}
 
-          {activeTab === 'reports' && <ReportsManager vehicles={vehicles} />}
+          {activeTab === 'reports' && <RouteAndReportsManager vehicles={vehicles} />}
+
+          {activeTab === 'maintenance' && (
+            <MaintenanceManager vehicles={vehicles} onRefresh={refreshAllManagementData} />
+          )}
         </main>
       </div>
     </div>
