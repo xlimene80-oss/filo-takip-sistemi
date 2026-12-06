@@ -37,7 +37,7 @@ const StatsCards = () => {
   ]
 
   return (
-    <div className="grid grid-cols-6 gap-3">
+    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
       {cards.map((card, i) => (
         <div key={i} className="bg-slate-950 border border-slate-800 rounded-lg p-2 flex flex-col items-center justify-center">
           <span className="text-[10px] uppercase tracking-wider text-slate-500 font-bold mb-0.5">{card.label}</span>

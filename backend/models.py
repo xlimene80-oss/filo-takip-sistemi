@@ -3,6 +3,7 @@ from sqlalchemy.orm import relationship
 from datetime import datetime
 from db import Base
 
+
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
@@ -11,6 +12,7 @@ class User(Base):
     role = Column(String)  # admin, fleet_manager, viewer
     created_at = Column(DateTime, default=datetime.utcnow)
 
+
 class Vehicle(Base):
     __tablename__ = "vehicles"
     id = Column(Integer, primary_key=True, index=True)
@@ -18,12 +20,14 @@ class Vehicle(Base):
     brand = Column(String)
     model = Column(String)
     year = Column(Integer)
-    status = Column(String, default="active")  # active, idle, offline, alarm
+    status = Column(String, default="active")  # active, idle, offline, stopped, alarm
     created_at = Column(DateTime, default=datetime.utcnow)
 
     driver = relationship("Driver", back_populates="vehicle", uselist=False)
-    live_location = relationship("LiveLocation", back_populates="vehicle", uselist=False)
-    history_routes = relationship("HistoryRoute", back_populates="vehicle")
+    live_location = relationship("LiveLocation", back_populates="vehicle", uselist=False, cascade="all, delete-orphan")
+    history_routes = relationship("HistoryRoute", back_populates="vehicle", cascade="all, delete-orphan")
+    alerts = relationship("Alert", back_populates="vehicle")
+
 
 class Driver(Base):
     __tablename__ = "drivers"
@@ -31,14 +35,15 @@ class Driver(Base):
     full_name = Column(String)
     phone = Column(String)
     license_no = Column(String)
-    vehicle_id = Column(Integer, ForeignKey("vehicles.id"), nullable=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="SET NULL"), nullable=True)
 
     vehicle = relationship("Vehicle", back_populates="driver")
+
 
 class LiveLocation(Base):
     __tablename__ = "live_locations"
     id = Column(Integer, primary_key=True, index=True)
-    vehicle_id = Column(Integer, ForeignKey("vehicles.id"), unique=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), unique=True)
     latitude = Column(Float)
     longitude = Column(Float)
     speed = Column(Float)
@@ -50,21 +55,37 @@ class LiveLocation(Base):
 
     vehicle = relationship("Vehicle", back_populates="live_location")
 
+
 class HistoryRoute(Base):
     __tablename__ = "history_routes"
     id = Column(Integer, primary_key=True, index=True)
-    vehicle_id = Column(Integer, ForeignKey("vehicles.id"))
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="CASCADE"), index=True)
     latitude = Column(Float)
     longitude = Column(Float)
     speed = Column(Float)
-    recorded_at = Column(DateTime, default=datetime.utcnow)
+    recorded_at = Column(DateTime, default=datetime.utcnow, index=True)
 
     vehicle = relationship("Vehicle", back_populates="history_routes")
+
 
 class Geofence(Base):
     __tablename__ = "geofences"
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String)
-    coordinates = Column(Text)  # JSON encoded string of coordinates
+    coordinates = Column(Text)  # JSON encoded string of [[lat, lng], ...]
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+    id = Column(Integer, primary_key=True, index=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="SET NULL"), nullable=True, index=True)
+    plate = Column(String, index=True)
+    alert_type = Column(String, index=True)  # GEOFENCE_ENTER, GEOFENCE_EXIT, MOCK_GPS, SIGNAL_LOST
+    severity = Column(String, default="WARNING")  # CRITICAL, WARNING, INFO
+    message = Column(Text)
+    is_read = Column(Boolean, default=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    vehicle = relationship("Vehicle", back_populates="alerts")
