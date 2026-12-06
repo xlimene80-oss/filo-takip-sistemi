@@ -1,6 +1,19 @@
 {
   "appId": "com.filotakip.app",
   "appName": "FiloTakip",
+  "webDir": "dist",
   "bundledWebRuntime": false,
-  "plugins": {}
+  "plugins": {
+    "BluetoothLe": {
+      "displayStrings": {
+        "scanning": "Araç BLE Beacon sinyali taranıyor...",
+        "cancel": "İptal",
+        "availableDevices": "Yakındaki Araç Beaconları",
+        "noDeviceFound": "Araç Beacon cihazı bulunamadı"
+      }
+    }
+  },
+  "android": {
+    "allowMixedContent": true
+  }
 }

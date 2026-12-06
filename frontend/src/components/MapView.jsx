@@ -1,8 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
-import { API_URL } from '../config'
-import { authFetch } from '../auth'
 
 const TILE_CONFIGS = {
   dark: {
@@ -21,35 +19,21 @@ const TILE_CONFIGS = {
 
 const MapView = ({
   vehicles = [],
-  geofences = [],
   filter = 'all',
   selectedVehicle = null,
   history = [],
   playbackPoint = null,
-  onGeofenceCreated,
 }) => {
   const mapContainerRef = useRef(null)
   const mapInstanceRef = useRef(null)
   const tileLayerRef = useRef(null)
   const markersRef = useRef({})
-  const geofenceLayerRef = useRef(null)
   const historyLayerRef = useRef(null)
   const playbackMarkerRef = useRef(null)
-  const drawLayerRef = useRef(null)
 
   const [tileStyle, setTileStyle] = useState('dark')
-  const [isDrawing, setIsDrawing] = useState(false)
-  const [draftPoints, setDraftPoints] = useState([])
-  const [regionName, setRegionName] = useState('')
-  const [drawError, setDrawError] = useState('')
-  const [savingRegion, setSavingRegion] = useState(false)
 
-  const isDrawingRef = useRef(false)
-  useEffect(() => {
-    isDrawingRef.current = isDrawing
-  }, [isDrawing])
-
-  // Initialize Map once
+  // Initialize free-roaming live map (no default depot/geofence overlays)
   useEffect(() => {
     if (!mapContainerRef.current || mapInstanceRef.current) return
 
@@ -64,16 +48,7 @@ const MapView = ({
     }).addTo(map)
 
     L.control.zoom({ position: 'bottomright' }).addTo(map)
-
-    geofenceLayerRef.current = L.layerGroup().addTo(map)
     historyLayerRef.current = L.layerGroup().addTo(map)
-    drawLayerRef.current = L.layerGroup().addTo(map)
-
-    map.on('click', (e) => {
-      if (!isDrawingRef.current) return
-      const { lat, lng } = e.latlng
-      setDraftPoints((prev) => [...prev, [Number(lat.toFixed(6)), Number(lng.toFixed(6))]])
-    })
 
     mapInstanceRef.current = map
 
@@ -98,28 +73,7 @@ const MapView = ({
     }).addTo(map)
   }, [tileStyle])
 
-  // Render active Geofence polygons on live map
-  useEffect(() => {
-    const layer = geofenceLayerRef.current
-    if (!layer) return
-    layer.clearLayers()
-
-    const safeGeofences = Array.isArray(geofences) ? geofences : []
-    safeGeofences
-      .filter((gf) => gf && gf.is_active !== false && Array.isArray(gf.coordinates) && gf.coordinates.length >= 3)
-      .forEach((gf) => {
-        L.polygon(gf.coordinates, {
-          color: '#10b981',
-          fillColor: '#10b981',
-          fillOpacity: 0.16,
-          weight: 2,
-        })
-          .bindTooltip(gf.name || 'Geofence', { sticky: true })
-          .addTo(layer)
-      })
-  }, [geofences])
-
-  // Render Vehicle markers + detailed Driver Info Popup
+  // Render free live Vehicle markers + Driver info popup
   useEffect(() => {
     const map = mapInstanceRef.current
     if (!map) return
@@ -209,7 +163,7 @@ const MapView = ({
             <div><b>Telefon:</b> ${v.driver_phone || '-'}</div>
             <div><b>Araç:</b> ${v.brand || ''} ${v.model || ''} (${v.year || '-'})</div>
             <div><b>Anlık Hız:</b> <span style="font-size: 14px; font-weight: 800; color: #0284c7;">${safeSpeed} km/s</span></div>
-            <div><b>Kontak:</b> <span style="font-weight: 700; color: ${v.ignition ? '#059669' : '#e11d48'};">${v.ignition ? 'Açık' : 'Kapalı'}</span></div>
+            <div><b>Kontak:</b> <span style="font-weight: 700; color: ${v.ignition ? '#059669' : '#e11d48'};">${v.ignition ? 'Açık' : 'Kapalı / Park'}</span></div>
             <div><b>GPS Hassasiyeti:</b> ${safeAccuracy} m</div>
           </div>
         </div>
@@ -228,7 +182,7 @@ const MapView = ({
     })
   }, [vehicles, filter, selectedVehicle])
 
-  // Pan to selected vehicle and open its popup when selection changes
+  // Pan to selected vehicle and open its popup
   useEffect(() => {
     const map = mapInstanceRef.current
     if (!map || !selectedVehicle) return
@@ -241,7 +195,7 @@ const MapView = ({
     }
   }, [selectedVehicle])
 
-  // Render History Replay polyline + start/end markers on the live map
+  // Render History Replay polyline + start/end markers when a vehicle history is open
   useEffect(() => {
     const map = mapInstanceRef.current
     const layer = historyLayerRef.current
@@ -330,84 +284,14 @@ const MapView = ({
     }
   }, [playbackPoint])
 
-  // Render quick interactive Geofence drawing layer on live map
-  useEffect(() => {
-    const layer = drawLayerRef.current
-    if (!layer) return
-    layer.clearLayers()
-    if (draftPoints.length === 0) return
-
-    draftPoints.forEach((pt, idx) => {
-      L.circleMarker(pt, {
-        radius: 6,
-        color: '#ffffff',
-        weight: 2,
-        fillColor: '#f59e0b',
-        fillOpacity: 1,
-      })
-        .bindTooltip(`Nokta ${idx + 1}`)
-        .addTo(layer)
-    })
-
-    if (draftPoints.length >= 3) {
-      L.polygon(draftPoints, {
-        color: '#f59e0b',
-        fillColor: '#f59e0b',
-        fillOpacity: 0.25,
-        weight: 2,
-        dashArray: '4, 4',
-      }).addTo(layer)
-    } else if (draftPoints.length === 2) {
-      L.polyline(draftPoints, {
-        color: '#f59e0b',
-        weight: 2,
-        dashArray: '4, 4',
-      }).addTo(layer)
-    }
-  }, [draftPoints])
-
-  const handleSaveQuickRegion = async (e) => {
-    e.preventDefault()
-    setDrawError('')
-    if (!regionName.trim() || draftPoints.length < 3) {
-      setDrawError('Bölge adı girin ve haritada en az 3 nokta seçin.')
-      return
-    }
-    setSavingRegion(true)
-    try {
-      const res = await authFetch(`${API_URL}/api/geofences`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: regionName.trim(),
-          coordinates: draftPoints,
-          is_active: true,
-        }),
-      })
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        setDrawError(data.detail || 'Bölge kaydedilemedi.')
-        return
-      }
-      setIsDrawing(false)
-      setDraftPoints([])
-      setRegionName('')
-      await onGeofenceCreated?.()
-    } catch {
-      setDrawError('Sunucuya bağlanılamadı.')
-    } finally {
-      setSavingRegion(false)
-    }
-  }
-
   return (
     <div className="w-full h-full relative overflow-hidden bg-[#0f172a]">
       <div
         ref={mapContainerRef}
-        className={`w-full h-full z-0 ${tileStyle === 'dark' ? 'map-dark-tiles' : ''} ${isDrawing ? 'cursor-crosshair' : ''}`}
+        className={`w-full h-full z-0 ${tileStyle === 'dark' ? 'map-dark-tiles' : ''}`}
       />
 
-      {/* Top-Left Toolbar: Map Style + Interactive New Geofence Tool */}
+      {/* Top-Left Map Style Selector */}
       <div className="absolute top-3 left-3 z-[900] flex flex-wrap items-center gap-2">
         <div className="flex gap-1 bg-slate-900/95 rounded-xl p-1 border border-slate-800 text-xs shadow-lg">
           {[
@@ -429,73 +313,7 @@ const MapView = ({
             </button>
           ))}
         </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            if (isDrawing) {
-              setIsDrawing(false)
-              setDraftPoints([])
-              setRegionName('')
-              setDrawError('')
-            } else {
-              setIsDrawing(true)
-              setDraftPoints([])
-              setDrawError('')
-            }
-          }}
-          className={`px-3 py-1.5 rounded-xl text-xs font-bold border shadow-lg transition-colors ${
-            isDrawing
-              ? 'bg-amber-500 text-slate-950 border-amber-400'
-              : 'bg-slate-900/95 hover:bg-slate-800 text-emerald-400 border-emerald-500/40'
-          }`}
-        >
-          {isDrawing ? 'Çizimi İptal Et' : '+ Yeni Bölge Ekle'}
-        </button>
       </div>
-
-      {/* Floating Quick Geofence Draw Form */}
-      {isDrawing && (
-        <form
-          onSubmit={handleSaveQuickRegion}
-          className="absolute top-14 left-3 z-[900] w-72 bg-slate-950/95 border border-amber-500/40 rounded-2xl p-3.5 shadow-2xl space-y-2.5"
-        >
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-bold text-amber-300">Yeni Geofence Çiz</span>
-            <span className="font-mono text-[11px] text-amber-200">
-              {draftPoints.length} nokta
-            </span>
-          </div>
-          <p className="text-[11px] text-slate-400">
-            Haritaya tıklayarak çokgen köşelerini ekleyin (en az 3 nokta).
-          </p>
-          {drawError && <div className="text-[11px] text-rose-400">{drawError}</div>}
-          <input
-            type="text"
-            value={regionName}
-            onChange={(e) => setRegionName(e.target.value)}
-            placeholder="Bölge adı..."
-            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-500"
-          />
-          <div className="flex gap-1.5">
-            <button
-              type="button"
-              disabled={draftPoints.length === 0}
-              onClick={() => setDraftPoints((p) => p.slice(0, -1))}
-              className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-200 text-xs disabled:opacity-40"
-            >
-              Geri Al
-            </button>
-            <button
-              type="submit"
-              disabled={savingRegion || draftPoints.length < 3}
-              className="flex-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold"
-            >
-              {savingRegion ? 'Kaydediliyor...' : 'Kaydet'}
-            </button>
-          </div>
-        </form>
-      )}
     </div>
   )
 }

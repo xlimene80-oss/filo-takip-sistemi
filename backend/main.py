@@ -983,12 +983,15 @@ async def receive_location_batch(
             })
             continue
 
-        # 2. Drift filter when stationary
+        # 2. Drift filter when stationary (never skip explicit ignition-off park lock transitions)
+        ignition_changed = current_loc is not None and bool(current_loc.ignition) != bool(update.ignition)
         if (
             current_loc
             and current_loc.latitude is not None
             and current_loc.longitude is not None
             and update.speed < 3
+            and update.ignition
+            and not ignition_changed
         ):
             lat_diff = abs(current_loc.latitude - update.latitude)
             lng_diff = abs(current_loc.longitude - update.longitude)
@@ -1123,8 +1126,10 @@ async def receive_location_batch(
         )
         db.add(history)
 
-        # 7. Update vehicle status
-        if update.speed > speed_limit:
+        # 7. Update vehicle status (ignition off = locked parked/stopped state)
+        if not update.ignition:
+            vehicle.status = "stopped"
+        elif update.speed > speed_limit:
             vehicle.status = "alarm"
         elif update.speed > 5:
             vehicle.status = "active"

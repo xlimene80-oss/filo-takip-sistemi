@@ -724,12 +724,10 @@ function App() {
                 <div className="flex-1 relative min-h-[280px]">
                   <MapView
                     vehicles={vehicles}
-                    geofences={geofences}
                     filter={filter}
                     selectedVehicle={selectedVehicle}
                     history={vehicleHistory}
                     playbackPoint={playbackPoint}
-                    onGeofenceCreated={fetchGeofences}
                   />
 
                   {selectedVehicle && (

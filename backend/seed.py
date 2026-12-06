@@ -81,11 +81,29 @@ def backfill_vehicle_maintenance_defaults(db):
         db.commit()
 
 
+DEFAULT_LEGACY_GEOFENCE_NAMES = (
+    "Şehitkamil Depo Bölgesi",
+    "Organize Sanayi Bölgesi (OSB)",
+)
+
+
+def remove_default_seed_geofences(db):
+    """Removes legacy default depot geofences so vehicles roam freely on the live map."""
+    deleted = (
+        db.query(Geofence)
+        .filter(Geofence.name.in_(DEFAULT_LEGACY_GEOFENCE_NAMES))
+        .delete(synchronize_session=False)
+    )
+    if deleted:
+        db.commit()
+
+
 def seed_data():
     init_db()
     db = SessionLocal()
     try:
         ensure_default_users(db)
+        remove_default_seed_geofences(db)
 
         if db.query(Vehicle).first():
             backfill_vehicle_maintenance_defaults(db)
@@ -93,30 +111,6 @@ def seed_data():
             return
 
         print("Seeding database...")
-
-        if not db.query(Geofence).first():
-            gf1 = Geofence(
-                name="Şehitkamil Depo Bölgesi",
-                coordinates=json.dumps([
-                    [37.0700, 37.3800],
-                    [37.0850, 37.3800],
-                    [37.0850, 37.4000],
-                    [37.0700, 37.4000]
-                ]),
-                is_active=True
-            )
-            gf2 = Geofence(
-                name="Organize Sanayi Bölgesi (OSB)",
-                coordinates=json.dumps([
-                    [37.1200, 37.4800],
-                    [37.1400, 37.4800],
-                    [37.1400, 37.5200],
-                    [37.1200, 37.5200]
-                ]),
-                is_active=True
-            )
-            db.add_all([gf1, gf2])
-            db.commit()
 
         vehicle_types = [
             ("Ford Transit", "Minibüs", 2023),
