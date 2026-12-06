@@ -2,6 +2,6 @@ fastapi
 uvicorn[standard]
 websockets
 sqlalchemy
-psycopg2-binary
+psycopg[binary]
 pydantic
 shapely
