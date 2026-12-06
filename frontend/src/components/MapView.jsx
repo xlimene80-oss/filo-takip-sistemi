@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { API_URL } from '../config'
+import { authFetch } from '../auth'
 
 const TILE_CONFIGS = {
   osm: {
@@ -374,7 +375,7 @@ const MapView = ({
     }
     setSavingRegion(true)
     try {
-      const res = await fetch(`${API_URL}/api/geofences`, {
+      const res = await authFetch(`${API_URL}/api/geofences`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

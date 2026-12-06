@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react'
+import React, { useEffect, useState, useCallback, useMemo } from 'react'
 import MapView from './components/MapView'
 import VehicleList from './components/VehicleList'
 import StatsCards from './components/StatsCards'
@@ -8,7 +8,17 @@ import ActivityLog from './components/ActivityLog'
 import VehiclesManager from './components/VehiclesManager'
 import DriversManager from './components/DriversManager'
 import GeofencesManager from './components/GeofencesManager'
+import ReportsManager from './components/ReportsManager'
+import LandingPage from './components/LandingPage'
+import LoginPage from './components/LoginPage'
 import { API_URL, WS_URL } from './config'
+import {
+  authFetch,
+  clearStoredToken,
+  getStoredToken,
+  setStoredToken,
+  setUnauthorizedHandler,
+} from './auth'
 import './index.css'
 
 const formatDateTimeLocal = (date) => {
@@ -26,13 +36,40 @@ const getDefaultHistoryRange = () => {
 }
 
 const NAV_TABS = [
-  { id: 'live', label: 'Canlı Takip', icon: 'M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z M15 11a3 3 0 11-6 0 3 3 0 016 0z' },
-  { id: 'vehicles', label: 'Araçlar', icon: 'M9 17a2 2 0 11-4 0 2 2 0 014 0zM19 17a2 2 0 11-4 0 2 2 0 014 0z M13 16V6a1 1 0 00-1-1H4a1 1 0 00-1 1v10a1 1 0 001 1h1m8-1a1 1 0 01-1 1H9m4-1V8a1 1 0 011-1h2.586a1 1 0 01.707.293l3.414 3.414a1 1 0 01.293.707V16a1 1 0 01-1 1h-1' },
-  { id: 'drivers', label: 'Sürücüler', icon: 'M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z' },
-  { id: 'geofences', label: 'Bölgeler (Geofence)', icon: 'M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7' },
+  {
+    id: 'live',
+    label: 'Canlı Takip',
+    icon: 'M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z M15 11a3 3 0 11-6 0 3 3 0 016 0z',
+  },
+  {
+    id: 'vehicles',
+    label: 'Araçlar',
+    icon: 'M9 17a2 2 0 11-4 0 2 2 0 014 0zM19 17a2 2 0 11-4 0 2 2 0 014 0z M13 16V6a1 1 0 00-1-1H4a1 1 0 00-1 1v10a1 1 0 001 1h1m8-1a1 1 0 01-1 1H9m4-1V8a1 1 0 011-1h2.586a1 1 0 01.707.293l3.414 3.414a1 1 0 01.293.707V16a1 1 0 01-1 1h-1',
+  },
+  {
+    id: 'drivers',
+    label: 'Sürücüler',
+    icon: 'M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z',
+  },
+  {
+    id: 'geofences',
+    label: 'Bölgeler (Geofence)',
+    icon: 'M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7',
+  },
+  {
+    id: 'reports',
+    label: 'Raporlar',
+    icon: 'M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z',
+  },
 ]
 
 function App() {
+  const [authToken, setAuthToken] = useState(() => getStoredToken())
+  const [currentUser, setCurrentUser] = useState(null)
+  const [authChecking, setAuthChecking] = useState(() => Boolean(getStoredToken()))
+  const [guestView, setGuestView] = useState('landing') // 'landing' | 'login'
+  const [prefillDemo, setPrefillDemo] = useState(false)
+
   const [activeTab, setActiveTab] = useState('live')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [wsConnected, setWsConnected] = useState(false)
@@ -54,10 +91,76 @@ function App() {
   const [historyStartDate, setHistoryStartDate] = useState(defaultRange.start)
   const [historyEndDate, setHistoryEndDate] = useState(defaultRange.end)
 
-  // Data loaders
+  const handleLogout = useCallback((showLogin = false) => {
+    clearStoredToken()
+    setAuthToken('')
+    setCurrentUser(null)
+    setWsConnected(false)
+    setVehicles([])
+    setDrivers([])
+    setGeofences([])
+    setAlerts([])
+    setUnreadCount(0)
+    setSelectedVehicle(null)
+    setVehicleHistory([])
+    setPlaybackPoint(null)
+    setGuestView(showLogin ? 'login' : 'landing')
+  }, [])
+
+  // Register global 401 handler
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      handleLogout(true)
+    })
+    return () => setUnauthorizedHandler(null)
+  }, [handleLogout])
+
+  // Validate stored token on mount
+  useEffect(() => {
+    if (!authToken) {
+      setAuthChecking(false)
+      return
+    }
+    if (currentUser) {
+      setAuthChecking(false)
+      return
+    }
+    let cancelled = false
+    setAuthChecking(true)
+    authFetch(`${API_URL}/api/auth/me`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((user) => {
+        if (cancelled) return
+        if (user && user.id) {
+          setCurrentUser(user)
+        } else {
+          handleLogout(false)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) handleLogout(false)
+      })
+      .finally(() => {
+        if (!cancelled) setAuthChecking(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [authToken, currentUser, handleLogout])
+
+  const handleLoginSuccess = (token, user) => {
+    setStoredToken(token)
+    setAuthToken(token)
+    setCurrentUser(user || null)
+    setPrefillDemo(false)
+    setActiveTab('live')
+  }
+
+  // Protected Data Loaders
   const fetchVehicles = useCallback(async () => {
     try {
-      const res = await fetch(`${API_URL}/api/vehicles`)
+      const res = await authFetch(`${API_URL}/api/vehicles`)
       if (res.ok) {
         const data = await res.json()
         if (Array.isArray(data)) setVehicles(data)
@@ -69,7 +172,7 @@ function App() {
 
   const fetchDrivers = useCallback(async () => {
     try {
-      const res = await fetch(`${API_URL}/api/drivers`)
+      const res = await authFetch(`${API_URL}/api/drivers`)
       if (res.ok) {
         const data = await res.json()
         if (Array.isArray(data)) setDrivers(data)
@@ -81,7 +184,7 @@ function App() {
 
   const fetchGeofences = useCallback(async () => {
     try {
-      const res = await fetch(`${API_URL}/api/geofences`)
+      const res = await authFetch(`${API_URL}/api/geofences`)
       if (res.ok) {
         const data = await res.json()
         if (Array.isArray(data)) setGeofences(data)
@@ -93,7 +196,7 @@ function App() {
 
   const fetchAlerts = useCallback(async () => {
     try {
-      const res = await fetch(`${API_URL}/api/alerts?limit=50`)
+      const res = await authFetch(`${API_URL}/api/alerts?limit=50`)
       if (res.ok) {
         const data = await res.json()
         if (data && Array.isArray(data.alerts)) {
@@ -110,8 +213,10 @@ function App() {
     await Promise.all([fetchVehicles(), fetchDrivers(), fetchGeofences(), fetchAlerts()])
   }, [fetchVehicles, fetchDrivers, fetchGeofences, fetchAlerts])
 
-  // Initial load & quiet WebSocket with 4s automatic reconnect
+  // Authenticated Dashboard Bootstrap + Token-Protected WebSocket Auto-Reconnect
   useEffect(() => {
+    if (!authToken || !currentUser) return
+
     let isUnmounted = false
     let ws = null
     let reconnectTimer = null
@@ -122,8 +227,11 @@ function App() {
 
     const connectWebSocket = () => {
       if (isUnmounted) return
+      const token = getStoredToken()
+      if (!token) return
+
       try {
-        ws = new WebSocket(`${WS_URL}/ws/tracking`)
+        ws = new WebSocket(`${WS_URL}/ws/tracking?token=${encodeURIComponent(token)}`)
       } catch {
         reconnectTimer = setTimeout(connectWebSocket, RECONNECT_DELAY_MS)
         return
@@ -165,7 +273,7 @@ function App() {
             }, 6000)
           }
         } catch {
-          // Ignore malformed WS payloads
+          // Ignore malformed frames
         }
       }
 
@@ -177,12 +285,15 @@ function App() {
         }
       }
 
-      ws.onclose = () => {
-        if (!isUnmounted) {
-          setWsConnected(false)
-          clearTimeout(reconnectTimer)
-          reconnectTimer = setTimeout(connectWebSocket, RECONNECT_DELAY_MS)
+      ws.onclose = (ev) => {
+        if (isUnmounted) return
+        setWsConnected(false)
+        if (ev?.code === 4401) {
+          handleLogout(true)
+          return
         }
+        clearTimeout(reconnectTimer)
+        reconnectTimer = setTimeout(connectWebSocket, RECONNECT_DELAY_MS)
       }
     }
 
@@ -200,7 +311,7 @@ function App() {
         ws.close()
       }
     }
-  }, [refreshAllManagementData])
+  }, [authToken, currentUser, refreshAllManagementData, handleLogout])
 
   // Fetch vehicle route history with optional date range
   const fetchVehicleHistory = useCallback(async (vehicleObj, startStr, endStr) => {
@@ -220,7 +331,7 @@ function App() {
         if (!Number.isNaN(e.getTime())) params.set('end_date', e.toISOString())
       }
       const query = params.toString()
-      const res = await fetch(
+      const res = await authFetch(
         `${API_URL}/api/vehicles/${vehicleId}/history${query ? `?${query}` : ''}`
       )
       if (res.ok) {
@@ -247,7 +358,7 @@ function App() {
 
   const handleMarkAlertRead = async (alertId) => {
     try {
-      const res = await fetch(`${API_URL}/api/alerts/${alertId}/read`, {
+      const res = await authFetch(`${API_URL}/api/alerts/${alertId}/read`, {
         method: 'PATCH',
       })
       if (res.ok) {
@@ -268,7 +379,7 @@ function App() {
 
   const handleMarkAllAlertsRead = async () => {
     try {
-      const res = await fetch(`${API_URL}/api/alerts/read-all`, {
+      const res = await authFetch(`${API_URL}/api/alerts/read-all`, {
         method: 'PATCH',
       })
       if (res.ok) {
@@ -280,16 +391,66 @@ function App() {
     }
   }
 
+  // Vehicles with expiring (<30 days) or expired inspection/insurance
+  const maintenanceAlertVehicles = useMemo(() => {
+    const safe = Array.isArray(vehicles) ? vehicles : []
+    return safe.filter(
+      (v) =>
+        v &&
+        (['expired', 'expiring'].includes(v.inspection_status) ||
+          ['expired', 'expiring'].includes(v.insurance_status))
+    )
+  }, [vehicles])
+
+  // --- Guest / Auth Loading Views ---
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center">
+        <div className="flex items-center gap-3 text-sm">
+          <span className="w-3 h-3 rounded-full bg-emerald-500 animate-ping" />
+          <span>Oturum doğrulanıyor...</span>
+        </div>
+      </div>
+    )
+  }
+
+  if (!authToken || !currentUser) {
+    if (guestView === 'login') {
+      return (
+        <LoginPage
+          prefillDemo={prefillDemo}
+          onLoginSuccess={handleLoginSuccess}
+          onBackToLanding={() => {
+            setPrefillDemo(false)
+            setGuestView('landing')
+          }}
+        />
+      )
+    }
+    return (
+      <LandingPage
+        onOpenLogin={() => {
+          setPrefillDemo(false)
+          setGuestView('login')
+        }}
+        onOpenDemo={() => {
+          setPrefillDemo(true)
+          setGuestView('login')
+        }}
+      />
+    )
+  }
+
   const currentTabMeta = NAV_TABS.find((t) => t.id === activeTab) || NAV_TABS[0]
 
   const renderSidebarNav = () => (
     <div className="flex flex-col h-full bg-slate-950 border-r border-slate-800 w-60 shrink-0">
       <div className="p-4 border-b border-slate-800 bg-slate-900/90 flex items-center justify-between">
         <div className="flex items-center space-x-2.5">
-          <div className="w-3 h-3 rounded-full bg-emerald-500 animate-pulse"></div>
+          <div className="w-3 h-3 rounded-full bg-emerald-500 animate-pulse" />
           <div>
             <h1 className="text-sm font-extrabold tracking-wider text-white">NIMBALYST FLEET</h1>
-            <span className="text-[10px] text-slate-400 font-mono">SaaS Filo Yönetim</span>
+            <span className="text-[10px] text-slate-400 font-mono">Enterprise SaaS</span>
           </div>
         </div>
         <button
@@ -312,24 +473,37 @@ function App() {
                 setActiveTab(tab.id)
                 setMobileMenuOpen(false)
               }}
-              className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-all ${
+              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-all ${
                 isActive
                   ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-950/50'
                   : 'text-slate-400 hover:text-slate-100 hover:bg-slate-900'
               }`}
             >
-              <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={tab.icon} />
-              </svg>
-              <span>{tab.label}</span>
+              <span className="flex items-center gap-3">
+                <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={tab.icon} />
+                </svg>
+                <span>{tab.label}</span>
+              </span>
+              {tab.id === 'vehicles' && maintenanceAlertVehicles.length > 0 && (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                  {maintenanceAlertVehicles.length}
+                </span>
+              )}
             </button>
           )
         })}
       </nav>
 
-      <div className="p-3 border-t border-slate-800 text-[11px] text-slate-500 flex items-center justify-between">
-        <span>v2.0 SaaS</span>
-        <span className="font-mono text-emerald-400">{vehicles.length} Araç</span>
+      <div className="p-3 border-t border-slate-800 space-y-2">
+        <div className="px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-800">
+          <div className="text-xs font-bold text-white truncate">{currentUser.full_name}</div>
+          <div className="text-[10px] text-slate-400 truncate font-mono">{currentUser.email}</div>
+        </div>
+        <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
+          <span>v3.0 Enterprise</span>
+          <span className="font-mono text-emerald-400">{vehicles.length} Araç</span>
+        </div>
       </div>
     </div>
   )
@@ -370,8 +544,8 @@ function App() {
             </h2>
           </div>
 
-          <div className="flex items-center gap-3">
-            <div className="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-slate-900 border border-slate-800 text-xs">
+          <div className="flex items-center gap-2.5">
+            <div className="hidden md:flex items-center gap-2 px-3 py-1 rounded-full bg-slate-900 border border-slate-800 text-xs">
               <span
                 className={`w-2 h-2 rounded-full ${
                   wsConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
@@ -388,6 +562,14 @@ function App() {
               onMarkRead={handleMarkAlertRead}
               onMarkAllRead={handleMarkAllAlertsRead}
             />
+
+            <button
+              type="button"
+              onClick={() => handleLogout(false)}
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-rose-600/20 hover:text-rose-300 hover:border-rose-500/40 border border-slate-700 text-slate-200 text-xs font-bold transition-colors"
+            >
+              Çıkış Yap
+            </button>
           </div>
         </header>
 
@@ -428,13 +610,57 @@ function App() {
                 />
               </div>
 
-              {/* Right Side: Stats + Map + Activity Logs */}
+              {/* Right Side: Stats + Maintenance Alert Bar + Map + Activity Logs */}
               <div className="flex-1 flex flex-col overflow-hidden min-w-0 min-h-0">
-                <div className="p-3 bg-slate-900/60 border-b border-slate-800 shrink-0">
+                <div className="p-3 bg-slate-900/60 border-b border-slate-800 shrink-0 space-y-2">
                   <StatsCards />
+
+                  {maintenanceAlertVehicles.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold text-amber-300">Evrak / Bakım Uyarıları:</span>
+                        {maintenanceAlertVehicles.slice(0, 4).map((v) => {
+                          const expired =
+                            v.inspection_status === 'expired' || v.insurance_status === 'expired'
+                          const label =
+                            v.inspection_status === 'expired'
+                              ? 'Muayene Doldu'
+                              : v.insurance_status === 'expired'
+                                ? 'Sigorta Doldu'
+                                : v.inspection_status === 'expiring'
+                                  ? `Muayene (${v.inspection_days_left}g)`
+                                  : `Sigorta (${v.insurance_days_left}g)`
+                          return (
+                            <span
+                              key={v.id}
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                expired
+                                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/50'
+                                  : 'bg-amber-500/20 text-amber-200 border-amber-500/40'
+                              }`}
+                            >
+                              {v.plate}: {label}
+                            </span>
+                          )
+                        })}
+                        {maintenanceAlertVehicles.length > 4 && (
+                          <span className="text-[11px] text-amber-300">
+                            +{maintenanceAlertVehicles.length - 4} araç daha
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('vehicles')}
+                        className="text-amber-300 hover:text-amber-200 font-bold underline shrink-0"
+                      >
+                        Araçları İncele →
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                <div className="flex-1 relative min-h-[300px]">
+                <div className="flex-1 relative min-h-[280px]">
                   <MapView
                     vehicles={vehicles}
                     geofences={geofences}
@@ -485,6 +711,8 @@ function App() {
           {activeTab === 'geofences' && (
             <GeofencesManager geofences={geofences} onRefresh={fetchGeofences} />
           )}
+
+          {activeTab === 'reports' && <ReportsManager vehicles={vehicles} />}
         </main>
       </div>
     </div>

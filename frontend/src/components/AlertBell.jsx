@@ -5,6 +5,7 @@ const ALERT_TYPE_LABELS = {
   GEOFENCE_EXIT: 'Bölge Çıkış',
   MOCK_GPS: 'Sahte GPS',
   SIGNAL_LOST: 'Sinyal Kaybı',
+  SPEED_VIOLATION: 'Hız İhlali',
 }
 
 const SEVERITY_STYLES = {

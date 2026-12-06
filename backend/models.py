@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, ForeignKey, Text
+from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, Date, ForeignKey, Text
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from db import Base
@@ -7,9 +7,12 @@ from db import Base
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
-    username = Column(String, unique=True, index=True)
-    hashed_password = Column(String)
-    role = Column(String)  # admin, fleet_manager, viewer
+    username = Column(String, unique=True, index=True, nullable=True)
+    email = Column(String, unique=True, index=True, nullable=True)
+    hashed_password = Column(String, nullable=False)
+    full_name = Column(String, default="Kullanıcı")
+    role = Column(String, default="viewer")  # admin, viewer
+    is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -21,6 +24,10 @@ class Vehicle(Base):
     model = Column(String)
     year = Column(Integer)
     status = Column(String, default="active")  # active, idle, offline, stopped, alarm
+    speed_limit = Column(Float, default=110.0)
+    inspection_date = Column(Date, nullable=True)  # Muayene Bitiş Tarihi
+    insurance_date = Column(Date, nullable=True)  # Sigorta/Kasko Bitiş Tarihi
+    next_maintenance_km = Column(Integer, nullable=True)  # Sonraki Bakım KM
     created_at = Column(DateTime, default=datetime.utcnow)
 
     driver = relationship("Driver", back_populates="vehicle", uselist=False)
@@ -82,7 +89,7 @@ class Alert(Base):
     id = Column(Integer, primary_key=True, index=True)
     vehicle_id = Column(Integer, ForeignKey("vehicles.id", ondelete="SET NULL"), nullable=True, index=True)
     plate = Column(String, index=True)
-    alert_type = Column(String, index=True)  # GEOFENCE_ENTER, GEOFENCE_EXIT, MOCK_GPS, SIGNAL_LOST
+    alert_type = Column(String, index=True)  # GEOFENCE_ENTER, GEOFENCE_EXIT, MOCK_GPS, SIGNAL_LOST, SPEED_VIOLATION
     severity = Column(String, default="WARNING")  # CRITICAL, WARNING, INFO
     message = Column(Text)
     is_read = Column(Boolean, default=False, index=True)

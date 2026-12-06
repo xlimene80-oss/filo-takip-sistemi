@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { API_URL } from '../config'
+import { authFetch } from '../auth'
 
 const GeofencesManager = ({ geofences = [], onRefresh }) => {
   const mapContainerRef = useRef(null)
@@ -146,7 +147,7 @@ const GeofencesManager = ({ geofences = [], onRefresh }) => {
     }
     setSaving(true)
     try {
-      const res = await fetch(`${API_URL}/api/geofences`, {
+      const res = await authFetch(`${API_URL}/api/geofences`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -176,7 +177,7 @@ const GeofencesManager = ({ geofences = [], onRefresh }) => {
 
   const handleToggle = async (gf) => {
     try {
-      const res = await fetch(`${API_URL}/api/geofences/${gf.id}/toggle`, {
+      const res = await authFetch(`${API_URL}/api/geofences/${gf.id}/toggle`, {
         method: 'PATCH',
       })
       if (res.ok) {
@@ -190,7 +191,7 @@ const GeofencesManager = ({ geofences = [], onRefresh }) => {
   const handleDelete = async (gf) => {
     if (!window.confirm(`"${gf.name}" bölgesini silmek istediğinize emin misiniz?`)) return
     try {
-      const res = await fetch(`${API_URL}/api/geofences/${gf.id}`, {
+      const res = await authFetch(`${API_URL}/api/geofences/${gf.id}`, {
         method: 'DELETE',
       })
       if (res.ok) {

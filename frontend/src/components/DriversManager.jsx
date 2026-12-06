@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { API_URL } from '../config'
+import { authFetch } from '../auth'
 
 const emptyForm = {
   full_name: '',
@@ -64,7 +65,7 @@ const DriversManager = ({ drivers = [], vehicles = [], onRefresh }) => {
       const url = editingDriver
         ? `${API_URL}/api/drivers/${editingDriver.id}`
         : `${API_URL}/api/drivers`
-      const res = await fetch(url, {
+      const res = await authFetch(url, {
         method: editingDriver ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -92,7 +93,7 @@ const DriversManager = ({ drivers = [], vehicles = [], onRefresh }) => {
     )
     if (!ok) return
     try {
-      const res = await fetch(`${API_URL}/api/drivers/${driver.id}`, {
+      const res = await authFetch(`${API_URL}/api/drivers/${driver.id}`, {
         method: 'DELETE',
       })
       if (!res.ok) {

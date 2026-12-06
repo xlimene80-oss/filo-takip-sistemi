@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { API_URL } from '../config'
+import { authFetch } from '../auth'
 
 const STATUS_BADGES = {
   active: { label: 'Aktif', cls: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40' },
@@ -15,6 +16,35 @@ const emptyForm = {
   model: '',
   year: new Date().getFullYear(),
   status: 'offline',
+  speed_limit: 110,
+  inspection_date: '',
+  insurance_date: '',
+  next_maintenance_km: '',
+}
+
+const renderDocBadge = (label, status, daysLeft, dateStr) => {
+  if (status === 'expired') {
+    return (
+      <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-bold rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/50">
+        {label} Süresi Doldu
+      </span>
+    )
+  }
+  if (status === 'expiring') {
+    return (
+      <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-bold rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/50">
+        {label} Yaklaşıyor ({daysLeft} gün)
+      </span>
+    )
+  }
+  if (dateStr) {
+    return (
+      <span className="text-[11px] text-slate-400 font-mono">
+        {label}: {dateStr}
+      </span>
+    )
+  }
+  return null
 }
 
 const VehiclesManager = ({ vehicles = [], onRefresh }) => {
@@ -40,7 +70,10 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
       statusFilter === 'all' ||
       (statusFilter === 'offline'
         ? v.status === 'offline' || v.status === 'stopped'
-        : v.status === statusFilter)
+        : statusFilter === 'doc_warning'
+          ? ['expired', 'expiring'].includes(v.inspection_status) ||
+            ['expired', 'expiring'].includes(v.insurance_status)
+          : v.status === statusFilter)
     return matchesQuery && matchesStatus
   })
 
@@ -59,6 +92,10 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
       model: v.model || '',
       year: v.year || new Date().getFullYear(),
       status: v.status || 'offline',
+      speed_limit: v.speed_limit != null ? v.speed_limit : 110,
+      inspection_date: v.inspection_date || '',
+      insurance_date: v.insurance_date || '',
+      next_maintenance_km: v.next_maintenance_km != null ? String(v.next_maintenance_km) : '',
     })
     setError('')
     setModalOpen(true)
@@ -75,11 +112,16 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
         model: form.model.trim(),
         year: Number(form.year),
         status: form.status,
+        speed_limit: Number(form.speed_limit || 110),
+        inspection_date: form.inspection_date || null,
+        insurance_date: form.insurance_date || null,
+        next_maintenance_km:
+          form.next_maintenance_km === '' ? null : Number(form.next_maintenance_km),
       }
       const url = editingVehicle
         ? `${API_URL}/api/vehicles/${editingVehicle.id}`
         : `${API_URL}/api/vehicles`
-      const res = await fetch(url, {
+      const res = await authFetch(url, {
         method: editingVehicle ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -107,7 +149,7 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
     )
     if (!ok) return
     try {
-      const res = await fetch(`${API_URL}/api/vehicles/${vehicle.id}`, {
+      const res = await authFetch(`${API_URL}/api/vehicles/${vehicle.id}`, {
         method: 'DELETE',
       })
       if (!res.ok) {
@@ -123,12 +165,12 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
 
   return (
     <div className="p-4 sm:p-6 h-full overflow-y-auto space-y-5">
-      {/* Header & Controls */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-white">Araç Yönetimi</h2>
+          <h2 className="text-xl font-bold text-white">Araç & Bakım Yönetimi</h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Filodaki toplam {safeVehicles.length} aracı görüntüleyin, düzenleyin veya yeni araç ekleyin.
+            Filodaki toplam {safeVehicles.length} aracı, hız limitlerini ve muayene/sigorta
+            sürelerini yönetin.
           </p>
         </div>
         <button
@@ -155,6 +197,7 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
           className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-slate-200 focus:outline-none focus:border-emerald-500"
         >
           <option value="all">Tüm Durumlar</option>
+          <option value="doc_warning">Evrak / Bakım Uyarısı Olanlar</option>
           <option value="active">Aktif</option>
           <option value="idle">Beklemede</option>
           <option value="alarm">Alarm</option>
@@ -170,9 +213,9 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
               <tr>
                 <th className="px-4 py-3.5">Plaka</th>
                 <th className="px-4 py-3.5">Marka / Model</th>
-                <th className="px-4 py-3.5">Yıl</th>
                 <th className="px-4 py-3.5">Atanan Sürücü</th>
-                <th className="px-4 py-3.5">Anlık Durum</th>
+                <th className="px-4 py-3.5">Anlık Durum & Limit</th>
+                <th className="px-4 py-3.5">Muayene / Sigorta / Bakım</th>
                 <th className="px-4 py-3.5 text-right">İşlemler</th>
               </tr>
             </thead>
@@ -195,9 +238,11 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                         {v.plate || '-'}
                       </td>
                       <td className="px-4 py-3.5 text-slate-200">
-                        {v.brand || ''} {v.model || ''}
+                        <div>
+                          {v.brand || ''} {v.model || ''}
+                        </div>
+                        <div className="text-xs text-slate-500 font-mono">{v.year || '-'}</div>
                       </td>
-                      <td className="px-4 py-3.5 text-slate-400 font-mono">{v.year || '-'}</td>
                       <td className="px-4 py-3.5">
                         {v.driver ? (
                           <div>
@@ -211,14 +256,40 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                         )}
                       </td>
                       <td className="px-4 py-3.5">
-                        <span
-                          className={`inline-flex px-2.5 py-0.5 text-xs font-bold rounded-full border ${badge.cls}`}
-                        >
-                          {badge.label}
-                        </span>
-                        <span className="ml-2 text-xs text-slate-400 font-mono">
-                          {Number(v.speed || 0).toFixed(1)} km/s
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`inline-flex px-2.5 py-0.5 text-xs font-bold rounded-full border ${badge.cls}`}
+                          >
+                            {badge.label}
+                          </span>
+                          <span className="text-xs text-slate-300 font-mono">
+                            {Number(v.speed || 0).toFixed(1)} km/s
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-mono mt-1">
+                          Limit: {Number(v.speed_limit || 110).toFixed(0)} km/s
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <div className="flex flex-col gap-1 items-start">
+                          {renderDocBadge(
+                            'Muayene',
+                            v.inspection_status,
+                            v.inspection_days_left,
+                            v.inspection_date
+                          )}
+                          {renderDocBadge(
+                            'Sigorta',
+                            v.insurance_status,
+                            v.insurance_days_left,
+                            v.insurance_date
+                          )}
+                          {v.next_maintenance_km != null && (
+                            <span className="text-[11px] text-slate-500 font-mono">
+                              Bakım: {Number(v.next_maintenance_km).toLocaleString('tr-TR')} km
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-4 py-3.5 text-right whitespace-nowrap space-x-2">
                         <button
@@ -248,8 +319,8 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
       {/* Add / Edit Modal */}
       {modalOpen && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-slate-950 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/90">
+          <div className="w-full max-w-lg bg-slate-950 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/90 shrink-0">
               <h3 className="font-bold text-white">
                 {editingVehicle ? 'Aracı Düzenle' : 'Yeni Araç Ekle'}
               </h3>
@@ -262,23 +333,39 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
               </button>
             </div>
 
-            <form onSubmit={handleSubmit} className="p-5 space-y-4">
+            <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
               {error && (
                 <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300">
                   {error}
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-400 mb-1">Plaka *</label>
-                <input
-                  type="text"
-                  required
-                  value={form.plate}
-                  onChange={(e) => setForm({ ...form, plate: e.target.value })}
-                  placeholder="27 ABC 123"
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white font-mono uppercase focus:outline-none focus:border-emerald-500"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-400 mb-1">Plaka *</label>
+                  <input
+                    type="text"
+                    required
+                    value={form.plate}
+                    onChange={(e) => setForm({ ...form, plate: e.target.value })}
+                    placeholder="27 ABC 123"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white font-mono uppercase focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-400 mb-1">
+                    Hız Limiti (km/s) *
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    min="10"
+                    max="300"
+                    value={form.speed_limit}
+                    onChange={(e) => setForm({ ...form, speed_limit: e.target.value })}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white font-mono focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -290,7 +377,7 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                     value={form.brand}
                     onChange={(e) => setForm({ ...form, brand: e.target.value })}
                     placeholder="Ford Transit"
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-500"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
                   />
                 </div>
                 <div>
@@ -301,7 +388,7 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                     value={form.model}
                     onChange={(e) => setForm({ ...form, model: e.target.value })}
                     placeholder="Panelvan"
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-500"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
                   />
                 </div>
               </div>
@@ -316,7 +403,7 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                     max="2100"
                     value={form.year}
                     onChange={(e) => setForm({ ...form, year: e.target.value })}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white font-mono focus:outline-none focus:border-emerald-500"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white font-mono focus:outline-none focus:border-emerald-500"
                   />
                 </div>
                 <div>
@@ -324,7 +411,7 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                   <select
                     value={form.status}
                     onChange={(e) => setForm({ ...form, status: e.target.value })}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-500"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
                   >
                     <option value="active">Aktif</option>
                     <option value="idle">Beklemede</option>
@@ -332,6 +419,51 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                     <option value="stopped">Duran</option>
                     <option value="offline">Çevrimdışı</option>
                   </select>
+                </div>
+              </div>
+
+              {/* Maintenance & Document Dates */}
+              <div className="pt-2 border-t border-slate-800">
+                <div className="text-xs font-bold text-emerald-400 uppercase tracking-wider mb-3">
+                  Bakım & Evrak Takibi
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-400 mb-1">
+                      Muayene Bitiş Tarihi
+                    </label>
+                    <input
+                      type="date"
+                      value={form.inspection_date}
+                      onChange={(e) => setForm({ ...form, inspection_date: e.target.value })}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-400 mb-1">
+                      Sigorta / Kasko Bitiş Tarihi
+                    </label>
+                    <input
+                      type="date"
+                      value={form.insurance_date}
+                      onChange={(e) => setForm({ ...form, insurance_date: e.target.value })}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="mt-3">
+                  <label className="block text-xs font-semibold text-slate-400 mb-1">
+                    Sonraki Bakım KM
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="Örn. 120000"
+                    value={form.next_maintenance_km}
+                    onChange={(e) => setForm({ ...form, next_maintenance_km: e.target.value })}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white font-mono focus:outline-none focus:border-emerald-500"
+                  />
                 </div>
               </div>
 

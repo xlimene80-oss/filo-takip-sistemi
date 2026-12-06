@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 // Capacitor native platform detection
 import { Capacitor } from '@capacitor/core'
-import { API_URL } from './config'
+import { API_URL, DEVICE_API_KEY } from './config'
 
 // IndexedDB Helper for Offline Black Box Buffer
 const DB_NAME = 'FleetOfflineBuffer'
@@ -75,8 +75,10 @@ const DriverApp = () => {
     const standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone
     setIsStandalone(standalone)
 
-    // Fetch vehicles list for selection
-    fetch(`${API_URL}/api/vehicles`)
+    // Fetch vehicles list for selection (protected by X-API-Key)
+    fetch(`${API_URL}/api/device/vehicles`, {
+      headers: { 'X-API-Key': DEVICE_API_KEY },
+    })
       .then(res => (res.ok ? res.json() : []))
       .then(data => {
         const list = Array.isArray(data) ? data : []
@@ -115,7 +117,10 @@ const DriverApp = () => {
         setBufferCount(pending.length)
         const res = await fetch(`${API_URL}/api/locations/batch`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-API-Key': DEVICE_API_KEY,
+          },
           body: JSON.stringify(pending)
         })
         if (res.ok) {
@@ -192,7 +197,10 @@ const DriverApp = () => {
             // Online: Direct Batch Send
             fetch(`${API_URL}/api/locations/batch`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'X-API-Key': DEVICE_API_KEY,
+              },
               body: JSON.stringify([payload])
             }).catch(() => {
               saveLocationToDB(payload)
@@ -277,7 +285,10 @@ const DriverApp = () => {
         if (navigator.onLine) {
           fetch(`${API_URL}/api/locations/batch`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-API-Key': DEVICE_API_KEY,
+            },
             body: JSON.stringify([payload])
           }).catch(() => {
             saveLocationToDB(payload)

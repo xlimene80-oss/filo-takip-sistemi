@@ -1,26 +1,46 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, HTTPException, Query, status
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, HTTPException, Header, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session, joinedload
 from pydantic import BaseModel, Field, field_validator
 import json
+import math
 import os
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, date, timedelta, timezone
 from typing import List, Optional
 
 from shapely.geometry import Point, Polygon
-from db import SessionLocal, engine
+from db import SessionLocal, engine, init_db
 from models import Vehicle, LiveLocation, Driver, Geofence, User, HistoryRoute, Alert
-from seed import seed_data
+from seed import seed_data, ensure_default_users
+from security import (
+    JWT_EXPIRE_SECONDS,
+    create_access_token,
+    decode_access_token,
+    verify_device_api_key,
+    verify_password,
+)
 import models
 
-models.Base.metadata.create_all(bind=engine)
+init_db()
 
 VALID_VEHICLE_STATUSES = {"active", "idle", "offline", "stopped", "alarm"}
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
 # --- Pydantic Schemas ---
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=255)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, v: str) -> str:
+        return v.strip().lower()
+
 
 class LocationUpdate(BaseModel):
     vehicle_id: int
@@ -40,6 +60,10 @@ class VehicleCreate(BaseModel):
     model: str = Field(..., min_length=1, max_length=64)
     year: int = Field(..., ge=1950, le=2100)
     status: str = Field(default="offline")
+    speed_limit: float = Field(default=110.0, ge=10.0, le=300.0)
+    inspection_date: Optional[date] = None
+    insurance_date: Optional[date] = None
+    next_maintenance_km: Optional[int] = Field(default=None, ge=0, le=5_000_000)
 
     @field_validator("plate", "brand", "model")
     @classmethod
@@ -62,6 +86,20 @@ class VehicleCreate(BaseModel):
             raise ValueError(f"Geçersiz araç durumu. İzin verilenler: {', '.join(sorted(VALID_VEHICLE_STATUSES))}")
         return val
 
+    @field_validator("inspection_date", "insurance_date", mode="before")
+    @classmethod
+    def empty_str_to_none_date(cls, v):
+        if v == "" or v is None:
+            return None
+        return v
+
+    @field_validator("next_maintenance_km", mode="before")
+    @classmethod
+    def empty_str_to_none_int(cls, v):
+        if v == "" or v is None:
+            return None
+        return v
+
 
 class VehicleUpdate(BaseModel):
     plate: Optional[str] = Field(default=None, min_length=2, max_length=32)
@@ -69,6 +107,10 @@ class VehicleUpdate(BaseModel):
     model: Optional[str] = Field(default=None, min_length=1, max_length=64)
     year: Optional[int] = Field(default=None, ge=1950, le=2100)
     status: Optional[str] = None
+    speed_limit: Optional[float] = Field(default=None, ge=10.0, le=300.0)
+    inspection_date: Optional[date] = None
+    insurance_date: Optional[date] = None
+    next_maintenance_km: Optional[int] = Field(default=None, ge=0, le=5_000_000)
 
     @field_validator("plate", "brand", "model")
     @classmethod
@@ -94,6 +136,20 @@ class VehicleUpdate(BaseModel):
         if val not in VALID_VEHICLE_STATUSES:
             raise ValueError(f"Geçersiz araç durumu. İzin verilenler: {', '.join(sorted(VALID_VEHICLE_STATUSES))}")
         return val
+
+    @field_validator("inspection_date", "insurance_date", mode="before")
+    @classmethod
+    def empty_str_to_none_date(cls, v):
+        if v == "" or v is None:
+            return None
+        return v
+
+    @field_validator("next_maintenance_km", mode="before")
+    @classmethod
+    def empty_str_to_none_int(cls, v):
+        if v == "" or v is None:
+            return None
+        return v
 
 
 class DriverCreate(BaseModel):
@@ -157,7 +213,7 @@ class GeofenceCreate(BaseModel):
         return validated
 
 
-# --- Helpers & Serializers ---
+# --- Auth & DB Dependencies ---
 
 def get_db():
     db = SessionLocal()
@@ -166,6 +222,72 @@ def get_db():
     finally:
         db.close()
 
+
+def serialize_user(user: User) -> dict:
+    return {
+        "id": user.id,
+        "email": user.email,
+        "full_name": user.full_name or user.username or "Kullanıcı",
+        "role": user.role or "viewer",
+        "is_active": bool(user.is_active),
+    }
+
+
+def get_user_from_token(token: Optional[str], db: Session) -> Optional[User]:
+    if not token:
+        return None
+    payload = decode_access_token(token)
+    if not payload:
+        return None
+    sub = payload.get("sub")
+    if not sub:
+        return None
+    try:
+        user_id = int(sub)
+    except (TypeError, ValueError):
+        return None
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user or not user.is_active:
+        return None
+    return user
+
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    token = credentials.credentials if credentials else None
+    user = get_user_from_token(token, db)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Oturum doğrulanamadı veya süresi doldu. Lütfen giriş yapın.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bu işlem için yönetici (admin) yetkisi gereklidir.",
+        )
+    return current_user
+
+
+def require_device_api_key(
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> str:
+    if not verify_device_api_key(x_api_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Geçersiz veya eksik X-API-Key başlığı.",
+        )
+    return x_api_key
+
+
+# --- Helpers & Serializers ---
 
 def parse_iso_datetime(value: str, field_name: str = "tarih") -> datetime:
     try:
@@ -179,13 +301,36 @@ def parse_iso_datetime(value: str, field_name: str = "tarih") -> datetime:
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Geçersiz {field_name} formatı. ISO 8601 formatı bekleniyor (örn. 2026-12-06T12:00:00).",
+            detail=f"Geçersiz {field_name} formatı. ISO 8601 formatı bekleniyor.",
         )
+
+
+def compute_document_status(target_date: Optional[date]):
+    if target_date is None:
+        return "none", None
+    days_left = (target_date - date.today()).days
+    if days_left < 0:
+        return "expired", days_left
+    if days_left <= 30:
+        return "expiring", days_left
+    return "ok", days_left
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    r = 6371.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    a = math.sin(dlat / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlng / 2) ** 2
+    return r * 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
 
 def serialize_vehicle(v: Vehicle) -> dict:
     loc = v.live_location
     driver = v.driver
+    insp_status, insp_days = compute_document_status(v.inspection_date)
+    ins_status, ins_days = compute_document_status(v.insurance_date)
     return {
         "id": v.id,
         "plate": v.plate,
@@ -193,6 +338,14 @@ def serialize_vehicle(v: Vehicle) -> dict:
         "model": v.model,
         "year": v.year,
         "status": v.status,
+        "speed_limit": float(v.speed_limit) if v.speed_limit is not None else 110.0,
+        "inspection_date": v.inspection_date.isoformat() if v.inspection_date else None,
+        "insurance_date": v.insurance_date.isoformat() if v.insurance_date else None,
+        "next_maintenance_km": v.next_maintenance_km,
+        "inspection_status": insp_status,
+        "inspection_days_left": insp_days,
+        "insurance_status": ins_status,
+        "insurance_days_left": ins_days,
         "latitude": loc.latitude if loc else None,
         "longitude": loc.longitude if loc else None,
         "speed": loc.speed if (loc and loc.speed is not None) else 0.0,
@@ -324,7 +477,6 @@ manager = ConnectionManager()
 # --- App Lifespan & Heartbeat Monitor ---
 
 async def check_stale_heartbeats(db: Session) -> List[dict]:
-    """Marks vehicles with no signal for >2 minutes as alarm and creates SIGNAL_LOST alerts."""
     two_minutes_ago = datetime.utcnow() - timedelta(minutes=2)
     stale_locations = (
         db.query(LiveLocation)
@@ -385,13 +537,14 @@ async def monitor_heartbeats():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    models.Base.metadata.create_all(bind=engine)
+    init_db()
+    seed_data()
     db = SessionLocal()
     try:
-        if db.query(Vehicle).count() == 0:
-            seed_data()
+        ensure_default_users(db)
     finally:
         db.close()
+
     heartbeat_task = asyncio.create_task(monitor_heartbeats())
     try:
         yield
@@ -403,32 +556,106 @@ async def lifespan(app: FastAPI):
             pass
 
 
-app = FastAPI(title="Filo Takip Sistemi API", lifespan=lifespan)
+app = FastAPI(title="Filo Takip Sistemi SaaS API", lifespan=lifespan)
+
+# Strict CORS configuration: localhost + explicit FRONTEND_URL / project Vercel domain only
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
+extra_frontend = os.getenv("FRONTEND_URL", "").strip()
+if extra_frontend:
+    for origin in extra_frontend.split(","):
+        cleaned = origin.strip().rstrip("/")
+        if cleaned and cleaned not in allowed_origins:
+            allowed_origins.append(cleaned)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:5173",
-        "https://vercel.app",
-    ],
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origins=allowed_origins,
+    allow_origin_regex=r"^https://filo-takip[\w-]*\.vercel\.app$",
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
 
-# --- Health & WebSocket ---
+# --- Public Health & Landing Summary ---
 
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
 
 
+@app.get("/api/public/summary")
+async def get_public_summary(db: Session = Depends(get_db)):
+    """Anonymous aggregate stats for the SaaS Landing Page (no sensitive fleet data)."""
+    total_vehicles = db.query(Vehicle).count()
+    active_vehicles = db.query(Vehicle).filter(Vehicle.status == "active").count()
+    geofence_count = db.query(Geofence).filter(Geofence.is_active == True).count()
+    return {
+        "total_vehicles": total_vehicles,
+        "active_vehicles": active_vehicles,
+        "geofence_count": geofence_count,
+        "uptime_pct": 99.9,
+    }
+
+
+# --- Authentication API ---
+
+@app.post("/api/auth/login")
+async def login(payload: LoginRequest, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == payload.email).first()
+    if not user or not verify_password(payload.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="E-posta veya şifre hatalı.",
+        )
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Kullanıcı hesabı pasif durumda.",
+        )
+
+    token = create_access_token(
+        {
+            "sub": str(user.id),
+            "email": user.email,
+            "role": user.role,
+        }
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": JWT_EXPIRE_SECONDS,
+        "user": serialize_user(user),
+    }
+
+
+@app.get("/api/auth/me")
+async def auth_me(current_user: User = Depends(get_current_user)):
+    return serialize_user(current_user)
+
+
+# --- Protected WebSocket (/ws/tracking?token=...) ---
+
 @app.websocket("/ws/tracking")
-async def websocket_endpoint(websocket: WebSocket):
+async def websocket_endpoint(
+    websocket: WebSocket,
+    token: Optional[str] = Query(default=None),
+):
+    db = SessionLocal()
+    try:
+        user = get_user_from_token(token, db)
+    finally:
+        db.close()
+
+    if not user:
+        await websocket.close(code=4401, reason="Unauthorized")
+        return
+
     await manager.connect(websocket)
     try:
         while True:
@@ -453,14 +680,37 @@ async def websocket_endpoint(websocket: WebSocket):
         manager.disconnect(websocket)
 
 
-# --- Telemetry Ingestion (Location Batch) ---
+# --- Device Endpoints (Protected by X-API-Key) ---
+
+@app.get("/api/device/vehicles")
+async def get_device_vehicles(
+    _: str = Depends(require_device_api_key),
+    db: Session = Depends(get_db),
+):
+    """Lightweight vehicle list for the mobile driver terminal (/driver) protected by X-API-Key."""
+    vehicles = db.query(Vehicle).order_by(Vehicle.id.asc()).all()
+    return [
+        {
+            "id": v.id,
+            "plate": v.plate,
+            "brand": v.brand,
+            "model": v.model,
+            "year": v.year,
+            "status": v.status,
+        }
+        for v in vehicles
+    ]
+
 
 @app.post("/api/locations/batch")
-async def receive_location_batch(updates: List[LocationUpdate], db: Session = Depends(get_db)):
+async def receive_location_batch(
+    updates: List[LocationUpdate],
+    _: str = Depends(require_device_api_key),
+    db: Session = Depends(get_db),
+):
     if not updates:
         return {"status": "ok", "received": 0, "geofence_checks": 0, "alerts_created": 0}
 
-    # Preload active geofences once with Shapely Polygon in (longitude, latitude) order
     geofences = db.query(Geofence).filter(Geofence.is_active == True).all()
     geofence_data = []
     for g in geofences:
@@ -469,7 +719,6 @@ async def receive_location_batch(updates: List[LocationUpdate], db: Session = De
         if polygon is not None:
             geofence_data.append({"id": g.id, "name": g.name, "polygon": polygon})
 
-    # Preload all referenced vehicles + their live locations in a single query (no N+1)
     vehicle_ids = {u.vehicle_id for u in updates}
     vehicles_list = (
         db.query(Vehicle)
@@ -480,9 +729,9 @@ async def receive_location_batch(updates: List[LocationUpdate], db: Session = De
     vehicles_map = {v.id: v for v in vehicles_list}
 
     pending_broadcasts = []
+    speed_alerted_in_batch = set()
 
     for update in updates:
-        # GPS noise filter (reject accuracy > 30m)
         if update.accuracy > 30:
             continue
 
@@ -516,15 +765,56 @@ async def receive_location_batch(updates: List[LocationUpdate], db: Session = De
             continue
 
         # 2. Drift filter when stationary
-        if current_loc and current_loc.latitude is not None and current_loc.longitude is not None and update.speed < 3:
+        if (
+            current_loc
+            and current_loc.latitude is not None
+            and current_loc.longitude is not None
+            and update.speed < 3
+        ):
             lat_diff = abs(current_loc.latitude - update.latitude)
             lng_diff = abs(current_loc.longitude - update.longitude)
             if lat_diff < 0.00015 and lng_diff < 0.00015:
                 current_loc.last_updated = datetime.utcnow()
                 continue
 
-        # 3. Geofence transition check: ONLY trigger on actual ENTER or EXIT (no spam while staying inside)
-        # Both Point and Polygon use (longitude, latitude) coordinate ordering
+        # 3. Speed Violation check (5-minute cooldown per vehicle)
+        speed_limit = float(vehicle.speed_limit) if vehicle.speed_limit is not None else 110.0
+        if update.speed > speed_limit and vehicle.id not in speed_alerted_in_batch:
+            five_min_ago = datetime.utcnow() - timedelta(minutes=5)
+            recent_speed_alert = (
+                db.query(Alert)
+                .filter(
+                    Alert.vehicle_id == vehicle.id,
+                    Alert.alert_type == "SPEED_VIOLATION",
+                    Alert.created_at >= five_min_ago,
+                )
+                .first()
+            )
+            if not recent_speed_alert:
+                speed_alerted_in_batch.add(vehicle.id)
+                alert = create_alert_record(
+                    db=db,
+                    vehicle_id=vehicle.id,
+                    plate=vehicle.plate,
+                    alert_type="SPEED_VIOLATION",
+                    severity="CRITICAL",
+                    message=(
+                        f"{vehicle.plate} aracı hız limitini aştı! "
+                        f"({update.speed:.1f} km/s > {speed_limit:.0f} km/s)"
+                    ),
+                )
+                pending_broadcasts.append({
+                    "type": "ALARM",
+                    "level": alert.severity,
+                    "alert_type": alert.alert_type,
+                    "title": "Hız Limiti İhlali",
+                    "vehicle_id": vehicle.id,
+                    "plate": vehicle.plate,
+                    "message": alert.message,
+                    "alert": serialize_alert(alert),
+                })
+
+        # 4. Geofence transition check: (longitude, latitude), ONLY trigger on enter/exit
         point = Point(float(update.longitude), float(update.latitude))
         prev_point = (
             Point(float(current_loc.longitude), float(current_loc.latitude))
@@ -577,7 +867,7 @@ async def receive_location_batch(updates: List[LocationUpdate], db: Session = De
                     "alert": serialize_alert(alert),
                 })
 
-        # 4. Update or insert LiveLocation
+        # 5. Update or insert LiveLocation
         now = datetime.utcnow()
         if current_loc:
             current_loc.latitude = update.latitude
@@ -603,7 +893,7 @@ async def receive_location_batch(updates: List[LocationUpdate], db: Session = De
             db.add(new_loc)
             vehicle.live_location = new_loc
 
-        # 5. Append to HistoryRoute
+        # 6. Append to HistoryRoute
         recorded_at = parse_iso_datetime(update.timestamp, "timestamp") if update.timestamp else now
         history = HistoryRoute(
             vehicle_id=update.vehicle_id,
@@ -614,8 +904,10 @@ async def receive_location_batch(updates: List[LocationUpdate], db: Session = De
         )
         db.add(history)
 
-        # 6. Update vehicle status
-        if update.speed > 5:
+        # 7. Update vehicle status
+        if update.speed > speed_limit:
+            vehicle.status = "alarm"
+        elif update.speed > 5:
             vehicle.status = "active"
         elif update.speed > 0:
             vehicle.status = "idle"
@@ -635,13 +927,14 @@ async def receive_location_batch(updates: List[LocationUpdate], db: Session = De
     }
 
 
-# --- Alerts API ---
+# --- Alerts API (JWT Protected) ---
 
 @app.get("/api/alerts")
 async def get_alerts(
     limit: int = Query(default=50, ge=1, le=200),
     alert_type: Optional[str] = Query(default=None),
     unread_only: bool = Query(default=False),
+    _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     query = db.query(Alert)
@@ -659,7 +952,10 @@ async def get_alerts(
 
 
 @app.patch("/api/alerts/read-all")
-async def mark_all_alerts_read(db: Session = Depends(get_db)):
+async def mark_all_alerts_read(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     updated = (
         db.query(Alert)
         .filter(Alert.is_read == False)
@@ -670,7 +966,11 @@ async def mark_all_alerts_read(db: Session = Depends(get_db)):
 
 
 @app.patch("/api/alerts/{alert_id}/read")
-async def mark_alert_read(alert_id: int, db: Session = Depends(get_db)):
+async def mark_alert_read(
+    alert_id: int,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     alert = db.query(Alert).filter(Alert.id == alert_id).first()
     if not alert:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alarm kaydı bulunamadı.")
@@ -681,15 +981,22 @@ async def mark_alert_read(alert_id: int, db: Session = Depends(get_db)):
     return {"status": "ok", "alert": serialize_alert(alert), "unread_count": unread_count}
 
 
-# --- Vehicles CRUD & History Replay ---
+# --- Vehicles CRUD & History Replay (JWT Protected) ---
 
 @app.get("/api/vehicles")
-async def get_vehicles(db: Session = Depends(get_db)):
+async def get_vehicles(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     return get_fleet_data_sync(db)
 
 
 @app.get("/api/vehicles/{vehicle_id}")
-async def get_vehicle(vehicle_id: int, db: Session = Depends(get_db)):
+async def get_vehicle(
+    vehicle_id: int,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     vehicle = (
         db.query(Vehicle)
         .options(joinedload(Vehicle.live_location), joinedload(Vehicle.driver))
@@ -698,35 +1005,15 @@ async def get_vehicle(vehicle_id: int, db: Session = Depends(get_db)):
     )
     if not vehicle:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Araç bulunamadı.")
-    loc = vehicle.live_location
-    driver = vehicle.driver
-    return {
-        "id": vehicle.id,
-        "plate": vehicle.plate,
-        "brand": vehicle.brand,
-        "model": vehicle.model,
-        "year": vehicle.year,
-        "status": vehicle.status,
-        "location": {
-            "latitude": loc.latitude,
-            "longitude": loc.longitude,
-            "speed": loc.speed,
-            "heading": loc.heading,
-            "ignition": loc.ignition,
-            "accuracy": loc.accuracy,
-            "last_updated": loc.last_updated.isoformat() if loc.last_updated else None,
-        } if loc else None,
-        "driver": {
-            "id": driver.id,
-            "full_name": driver.full_name,
-            "phone": driver.phone,
-            "license_no": driver.license_no,
-        } if driver else None,
-    }
+    return serialize_vehicle(vehicle)
 
 
 @app.post("/api/vehicles", status_code=status.HTTP_201_CREATED)
-async def create_vehicle(payload: VehicleCreate, db: Session = Depends(get_db)):
+async def create_vehicle(
+    payload: VehicleCreate,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     existing = db.query(Vehicle).filter(Vehicle.plate == payload.plate).first()
     if existing:
         raise HTTPException(
@@ -740,10 +1027,13 @@ async def create_vehicle(payload: VehicleCreate, db: Session = Depends(get_db)):
         model=payload.model,
         year=payload.year,
         status=payload.status,
+        speed_limit=payload.speed_limit,
+        inspection_date=payload.inspection_date,
+        insurance_date=payload.insurance_date,
+        next_maintenance_km=payload.next_maintenance_km,
     )
     db.add(vehicle)
     db.commit()
-    db.refresh(vehicle)
 
     vehicle = (
         db.query(Vehicle)
@@ -755,7 +1045,12 @@ async def create_vehicle(payload: VehicleCreate, db: Session = Depends(get_db)):
 
 
 @app.put("/api/vehicles/{vehicle_id}")
-async def update_vehicle(vehicle_id: int, payload: VehicleUpdate, db: Session = Depends(get_db)):
+async def update_vehicle(
+    vehicle_id: int,
+    payload: VehicleUpdate,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     vehicle = (
         db.query(Vehicle)
         .options(joinedload(Vehicle.live_location), joinedload(Vehicle.driver))
@@ -782,6 +1077,14 @@ async def update_vehicle(vehicle_id: int, payload: VehicleUpdate, db: Session = 
         vehicle.year = payload.year
     if payload.status is not None:
         vehicle.status = payload.status
+    if payload.speed_limit is not None:
+        vehicle.speed_limit = payload.speed_limit
+    if "inspection_date" in payload.model_fields_set:
+        vehicle.inspection_date = payload.inspection_date
+    if "insurance_date" in payload.model_fields_set:
+        vehicle.insurance_date = payload.insurance_date
+    if "next_maintenance_km" in payload.model_fields_set:
+        vehicle.next_maintenance_km = payload.next_maintenance_km
 
     db.commit()
     db.refresh(vehicle)
@@ -789,7 +1092,11 @@ async def update_vehicle(vehicle_id: int, payload: VehicleUpdate, db: Session = 
 
 
 @app.delete("/api/vehicles/{vehicle_id}")
-async def delete_vehicle(vehicle_id: int, db: Session = Depends(get_db)):
+async def delete_vehicle(
+    vehicle_id: int,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     vehicle = (
         db.query(Vehicle)
         .options(joinedload(Vehicle.driver), joinedload(Vehicle.live_location))
@@ -799,8 +1106,6 @@ async def delete_vehicle(vehicle_id: int, db: Session = Depends(get_db)):
     if not vehicle:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Araç bulunamadı.")
 
-    # Clean up driver link and preserve historical alerts by clearing FK;
-    # LiveLocation and HistoryRoute are removed cleanly via ORM cascade="all, delete-orphan".
     db.query(Driver).filter(Driver.vehicle_id == vehicle_id).update(
         {"vehicle_id": None}, synchronize_session=False
     )
@@ -818,6 +1123,7 @@ async def get_vehicle_history(
     vehicle_id: int,
     start_date: Optional[str] = Query(default=None),
     end_date: Optional[str] = Query(default=None),
+    _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
@@ -855,10 +1161,13 @@ async def get_vehicle_history(
     ]
 
 
-# --- Drivers CRUD ---
+# --- Drivers CRUD (JWT Protected) ---
 
 @app.get("/api/drivers")
-async def get_drivers(db: Session = Depends(get_db)):
+async def get_drivers(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     drivers = (
         db.query(Driver)
         .options(joinedload(Driver.vehicle))
@@ -869,12 +1178,15 @@ async def get_drivers(db: Session = Depends(get_db)):
 
 
 @app.post("/api/drivers", status_code=status.HTTP_201_CREATED)
-async def create_driver(payload: DriverCreate, db: Session = Depends(get_db)):
+async def create_driver(
+    payload: DriverCreate,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     if payload.vehicle_id is not None:
         vehicle = db.query(Vehicle).filter(Vehicle.id == payload.vehicle_id).first()
         if not vehicle:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Atanacak araç bulunamadı.")
-        # Keep 1-to-1 driver-vehicle assignment clean
         db.query(Driver).filter(Driver.vehicle_id == payload.vehicle_id).update(
             {"vehicle_id": None}, synchronize_session=False
         )
@@ -898,7 +1210,12 @@ async def create_driver(payload: DriverCreate, db: Session = Depends(get_db)):
 
 
 @app.put("/api/drivers/{driver_id}")
-async def update_driver(driver_id: int, payload: DriverUpdate, db: Session = Depends(get_db)):
+async def update_driver(
+    driver_id: int,
+    payload: DriverUpdate,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     driver = (
         db.query(Driver)
         .options(joinedload(Driver.vehicle))
@@ -938,7 +1255,11 @@ async def update_driver(driver_id: int, payload: DriverUpdate, db: Session = Dep
 
 
 @app.delete("/api/drivers/{driver_id}")
-async def delete_driver(driver_id: int, db: Session = Depends(get_db)):
+async def delete_driver(
+    driver_id: int,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     driver = db.query(Driver).filter(Driver.id == driver_id).first()
     if not driver:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sürücü bulunamadı.")
@@ -947,18 +1268,23 @@ async def delete_driver(driver_id: int, db: Session = Depends(get_db)):
     return {"status": "ok", "deleted_id": driver_id}
 
 
-# --- Geofences CRUD ---
+# --- Geofences CRUD (JWT Protected) ---
 
 @app.get("/api/geofences")
 async def get_geofences_api(
     active_only: bool = Query(default=False),
+    _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     return get_geofences_sync(db, active_only=active_only)
 
 
 @app.post("/api/geofences", status_code=status.HTTP_201_CREATED)
-async def create_geofence(payload: GeofenceCreate, db: Session = Depends(get_db)):
+async def create_geofence(
+    payload: GeofenceCreate,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     polygon = build_shapely_polygon(payload.coordinates)
     if polygon is None:
         raise HTTPException(
@@ -978,7 +1304,11 @@ async def create_geofence(payload: GeofenceCreate, db: Session = Depends(get_db)
 
 
 @app.patch("/api/geofences/{geofence_id}/toggle")
-async def toggle_geofence(geofence_id: int, db: Session = Depends(get_db)):
+async def toggle_geofence(
+    geofence_id: int,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     geofence = db.query(Geofence).filter(Geofence.id == geofence_id).first()
     if not geofence:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bölge (Geofence) bulunamadı.")
@@ -989,7 +1319,11 @@ async def toggle_geofence(geofence_id: int, db: Session = Depends(get_db)):
 
 
 @app.delete("/api/geofences/{geofence_id}")
-async def delete_geofence(geofence_id: int, db: Session = Depends(get_db)):
+async def delete_geofence(
+    geofence_id: int,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     geofence = db.query(Geofence).filter(Geofence.id == geofence_id).first()
     if not geofence:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bölge (Geofence) bulunamadı.")
@@ -998,10 +1332,13 @@ async def delete_geofence(geofence_id: int, db: Session = Depends(get_db)):
     return {"status": "ok", "deleted_id": geofence_id}
 
 
-# --- Fleet Stats ---
+# --- Fleet Stats (JWT Protected) ---
 
 @app.get("/api/stats")
-async def get_stats(db: Session = Depends(get_db)):
+async def get_stats(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     vehicles = db.query(Vehicle).options(joinedload(Vehicle.live_location)).all()
     total = len(vehicles)
     active = sum(1 for v in vehicles if v.status == "active")
@@ -1016,6 +1353,16 @@ async def get_stats(db: Session = Depends(get_db)):
     ]
     avg_speed = sum(speeds) / len(speeds) if speeds else 0.0
 
+    maintenance_warnings = 0
+    expired_docs = 0
+    for v in vehicles:
+        insp_status, _ = compute_document_status(v.inspection_date)
+        ins_status, _ = compute_document_status(v.insurance_date)
+        if insp_status == "expired" or ins_status == "expired":
+            expired_docs += 1
+        if insp_status in ("expired", "expiring") or ins_status in ("expired", "expiring"):
+            maintenance_warnings += 1
+
     return {
         "total_vehicles": total,
         "active_count": active,
@@ -1023,6 +1370,143 @@ async def get_stats(db: Session = Depends(get_db)):
         "alarm_count": alarm,
         "offline_count": offline,
         "average_speed": round(avg_speed, 1),
+        "maintenance_warning_count": maintenance_warnings,
+        "expired_documents_count": expired_docs,
+    }
+
+
+# --- Reports API (JWT Protected) ---
+
+@app.get("/api/reports/route")
+async def get_route_report(
+    vehicle_id: Optional[int] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    now = datetime.utcnow()
+    start_dt = parse_iso_datetime(start_date, "start_date") if start_date else None
+    end_dt = parse_iso_datetime(end_date, "end_date") if end_date else None
+
+    if start_dt is None and end_dt is None:
+        start_dt = now - timedelta(hours=24)
+        end_dt = now
+    elif start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Başlangıç tarihi bitiş tarihinden büyük olamaz.",
+        )
+
+    query = (
+        db.query(HistoryRoute)
+        .options(joinedload(HistoryRoute.vehicle).joinedload(Vehicle.driver))
+    )
+    if vehicle_id is not None:
+        query = query.filter(HistoryRoute.vehicle_id == vehicle_id)
+    if start_dt is not None:
+        query = query.filter(HistoryRoute.recorded_at >= start_dt)
+    if end_dt is not None:
+        query = query.filter(HistoryRoute.recorded_at <= end_dt)
+
+    records = query.order_by(HistoryRoute.vehicle_id.asc(), HistoryRoute.recorded_at.asc()).limit(5000).all()
+
+    rows = []
+    total_distance = 0.0
+    speed_sum = 0.0
+    max_speed = 0.0
+    violation_count = 0
+    prev_by_vehicle = {}
+
+    for rec in records:
+        v = rec.vehicle
+        limit = float(v.speed_limit) if (v and v.speed_limit is not None) else 110.0
+        spd = float(rec.speed) if rec.speed is not None else 0.0
+        is_violation = spd > limit
+        if is_violation:
+            violation_count += 1
+        speed_sum += spd
+        if spd > max_speed:
+            max_speed = spd
+
+        prev = prev_by_vehicle.get(rec.vehicle_id)
+        if prev and rec.latitude is not None and rec.longitude is not None:
+            total_distance += haversine_km(prev.latitude, prev.longitude, rec.latitude, rec.longitude)
+        if rec.latitude is not None and rec.longitude is not None:
+            prev_by_vehicle[rec.vehicle_id] = rec
+
+        rows.append({
+            "id": rec.id,
+            "vehicle_id": rec.vehicle_id,
+            "plate": v.plate if v else f"#{rec.vehicle_id}",
+            "driver": v.driver.full_name if (v and v.driver) else "-",
+            "recorded_at": rec.recorded_at.isoformat() if rec.recorded_at else None,
+            "latitude": rec.latitude,
+            "longitude": rec.longitude,
+            "speed": round(spd, 1),
+            "speed_limit": round(limit, 1),
+            "is_violation": is_violation,
+        })
+
+    return {
+        "summary": {
+            "total_points": len(rows),
+            "total_distance_km": round(total_distance, 2),
+            "avg_speed": round(speed_sum / len(rows), 1) if rows else 0.0,
+            "max_speed": round(max_speed, 1),
+            "speed_violation_count": violation_count,
+        },
+        "rows": rows,
+    }
+
+
+@app.get("/api/reports/alerts")
+async def get_alerts_report(
+    vehicle_id: Optional[int] = Query(default=None),
+    alert_type: Optional[str] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    now = datetime.utcnow()
+    start_dt = parse_iso_datetime(start_date, "start_date") if start_date else None
+    end_dt = parse_iso_datetime(end_date, "end_date") if end_date else None
+
+    if start_dt is None and end_dt is None:
+        start_dt = now - timedelta(days=7)
+        end_dt = now
+    elif start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Başlangıç tarihi bitiş tarihinden büyük olamaz.",
+        )
+
+    query = db.query(Alert)
+    if vehicle_id is not None:
+        query = query.filter(Alert.vehicle_id == vehicle_id)
+    if alert_type:
+        query = query.filter(Alert.alert_type == alert_type)
+    if start_dt is not None:
+        query = query.filter(Alert.created_at >= start_dt)
+    if end_dt is not None:
+        query = query.filter(Alert.created_at <= end_dt)
+
+    alerts = query.order_by(Alert.created_at.desc(), Alert.id.desc()).limit(2000).all()
+    rows = [serialize_alert(a) for a in alerts]
+
+    return {
+        "summary": {
+            "total_alerts": len(rows),
+            "critical_count": sum(1 for a in rows if a["severity"] == "CRITICAL"),
+            "geofence_count": sum(
+                1 for a in rows if a["alert_type"] in ("GEOFENCE_ENTER", "GEOFENCE_EXIT")
+            ),
+            "speed_violation_count": sum(
+                1 for a in rows if a["alert_type"] == "SPEED_VIOLATION"
+            ),
+        },
+        "rows": rows,
     }
 
 

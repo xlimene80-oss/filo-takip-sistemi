@@ -12,6 +12,10 @@ services:
         fromDatabase:
           name: filo-takip-db
           property: connectionString
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: DEVICE_API_KEY
+        value: filo-device-key-2026
 
 databases:
   - name: filo-takip-db
