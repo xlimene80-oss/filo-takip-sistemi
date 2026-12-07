@@ -1,9 +1,10 @@
 import time
 import random
 import math
-from db import SessionLocal
+import sys
+from db import SessionLocal, utcnow
 from models import Vehicle, LiveLocation, HistoryRoute
-from datetime import datetime
+from security import is_production
 
 GAZIANTEP_CENTER_LAT = 37.0662
 GAZIANTEP_CENTER_LNG = 37.3833
@@ -105,6 +106,10 @@ def simulate_vehicle_state(vehicle, loc, dt_seconds, mode="normal"):
     return history
 
 def run_simulator():
+    if is_production():
+        raise RuntimeError(
+            "GPS simülatörü production ortamında devre dışıdır (yalnızca APP_ENV=development)."
+        )
     print("Starting Advanced GPS Simulator (with Fake GPS, Drift & Tunnel test modes)...")
     db = SessionLocal()
     try:
@@ -133,7 +138,10 @@ def run_simulator():
                 if history:
                     history_entries.append(history)
 
-                loc.last_updated = datetime.utcnow()
+                now = utcnow()
+                loc.device_time = now
+                loc.last_seen_at = now
+                loc.last_updated = now
 
             if history_entries:
                 db.add_all(history_entries)
@@ -154,4 +162,8 @@ def run_simulator():
         db.close()
 
 if __name__ == "__main__":
-    run_simulator()
+    try:
+        run_simulator()
+    except RuntimeError as exc:
+        print(f"HATA: {exc}", file=sys.stderr)
+        sys.exit(1)

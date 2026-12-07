@@ -116,7 +116,13 @@ const buildWhatsAppUrl = (phone, message) => {
     : `https://wa.me/?text=${encoded}`
 }
 
-const RouteAndReportsManager = ({ vehicles = [], alertSettings = null, onOpenSettings }) => {
+const RouteAndReportsManager = ({
+  vehicles = [],
+  alertSettings = null,
+  userRole = 'viewer',
+  onOpenSettings,
+}) => {
+  const isViewer = userRole === 'viewer'
   const safeVehicles = Array.isArray(vehicles) ? vehicles : []
   const now = new Date()
   const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000)
@@ -1186,11 +1192,18 @@ const RouteAndReportsManager = ({ vehicles = [], alertSettings = null, onOpenSet
                         {item.plate}
                       </div>
                       <div className="text-xs text-slate-300 font-medium">{item.driver_name}</div>
-                      {item.driver_phone && (
+                      {item.driver_phone ? (
                         <div className="text-[11px] font-mono text-slate-500">
                           {item.driver_phone}
                         </div>
-                      )}
+                      ) : item.driver_name && item.driver_name !== 'Sürücü Atanmadı' && isViewer ? (
+                        <div
+                          className="text-[11px] font-mono text-slate-600"
+                          title="Kişisel veri gizlendi"
+                        >
+                          ***
+                        </div>
+                      ) : null}
                     </div>
                     <span className={`px-2.5 py-1 rounded-full text-xs font-extrabold border ${gradeStyle}`}>
                       {item.grade_label}

@@ -2,7 +2,9 @@ import React, { useState, useEffect } from 'react'
 import { API_URL } from '../config'
 import { authFetch } from '../auth'
 
-const AlertSettingsModal = ({ isOpen, onClose, drivers = [], onSaved }) => {
+const AlertSettingsModal = ({ isOpen, onClose, drivers = [], userRole = 'viewer', onSaved }) => {
+  const isAdmin = userRole === 'admin'
+  const canRead = userRole === 'admin' || userRole === 'fleet_manager'
   const [defaultSpeedLimit, setDefaultSpeedLimit] = useState(110)
   const [applyToAll, setApplyToAll] = useState(false)
   const [alertEmailTo, setAlertEmailTo] = useState('')
@@ -41,10 +43,11 @@ const AlertSettingsModal = ({ isOpen, onClose, drivers = [], onSaved }) => {
       .finally(() => setLoading(false))
   }, [isOpen, drivers])
 
-  if (!isOpen) return null
+  if (!isOpen || !canRead) return null
 
   const handleSaveSettings = async (e) => {
     e.preventDefault()
+    if (!isAdmin) return
     setSaving(true)
     setError('')
     setMessage('')
@@ -110,6 +113,12 @@ const AlertSettingsModal = ({ isOpen, onClose, drivers = [], onSaved }) => {
 
         <form onSubmit={handleSaveSettings} className="p-5 space-y-4 overflow-y-auto">
           {loading && <div className="text-xs text-slate-400">Ayarlar yükleniyor...</div>}
+          {!isAdmin && (
+            <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/35 text-xs text-sky-300">
+              Bu ekran yalnızca görüntüleme modundadır. Bildirim ve hız limiti ayarlarını yalnızca{' '}
+              <b>Yönetici (admin)</b> rolü değiştirebilir.
+            </div>
+          )}
           {error && (
             <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300">
               {error}
@@ -121,7 +130,8 @@ const AlertSettingsModal = ({ isOpen, onClose, drivers = [], onSaved }) => {
             </div>
           )}
 
-          {/* Speed Limit */}
+          <fieldset disabled={!isAdmin} className="space-y-4 disabled:opacity-75">
+            {/* Speed Limit */}
           <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-bold text-slate-200">
@@ -226,6 +236,7 @@ const AlertSettingsModal = ({ isOpen, onClose, drivers = [], onSaved }) => {
               </div>
             </div>
           )}
+          </fieldset>
 
           <div className="flex justify-end gap-2 pt-2">
             <button
@@ -235,13 +246,15 @@ const AlertSettingsModal = ({ isOpen, onClose, drivers = [], onSaved }) => {
             >
               Kapat
             </button>
-            <button
-              type="submit"
-              disabled={saving}
-              className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold"
-            >
-              {saving ? 'Kaydediliyor...' : 'Ayarları Kaydet'}
-            </button>
+            {isAdmin && (
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold"
+              >
+                {saving ? 'Kaydediliyor...' : 'Ayarları Kaydet'}
+              </button>
+            )}
           </div>
         </form>
       </div>

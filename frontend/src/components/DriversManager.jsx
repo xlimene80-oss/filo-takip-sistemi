@@ -9,7 +9,9 @@ const emptyForm = {
   vehicle_id: '',
 }
 
-const DriversManager = ({ drivers = [], vehicles = [], onRefresh }) => {
+const DriversManager = ({ drivers = [], vehicles = [], userRole = 'viewer', onRefresh }) => {
+  const canManage = userRole === 'admin' || userRole === 'fleet_manager'
+  const isViewer = userRole === 'viewer'
   const [search, setSearch] = useState('')
   const [modalOpen, setModalOpen] = useState(false)
   const [editingDriver, setEditingDriver] = useState(null)
@@ -33,6 +35,7 @@ const DriversManager = ({ drivers = [], vehicles = [], onRefresh }) => {
   })
 
   const openCreateModal = () => {
+    if (!canManage) return
     setEditingDriver(null)
     setForm(emptyForm)
     setError('')
@@ -40,6 +43,7 @@ const DriversManager = ({ drivers = [], vehicles = [], onRefresh }) => {
   }
 
   const openEditModal = (d) => {
+    if (!canManage) return
     setEditingDriver(d)
     setForm({
       full_name: d.full_name || '',
@@ -125,13 +129,15 @@ const DriversManager = ({ drivers = [], vehicles = [], onRefresh }) => {
             Toplam {safeDrivers.length} sürücü kayıtlı. Sürücü bilgilerini yönetebilir ve araç atayabilirsiniz.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm shadow-lg shadow-emerald-950/50 transition-colors self-start md:self-auto"
-        >
-          + Yeni Sürücü Ekle
-        </button>
+        {canManage && (
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm shadow-lg shadow-emerald-950/50 transition-colors self-start md:self-auto"
+          >
+            + Yeni Sürücü Ekle
+          </button>
+        )}
       </div>
 
       <div>
@@ -153,13 +159,13 @@ const DriversManager = ({ drivers = [], vehicles = [], onRefresh }) => {
                 <th className="px-4 py-3.5">Telefon</th>
                 <th className="px-4 py-3.5">Ehliyet No</th>
                 <th className="px-4 py-3.5">Kullandığı Araç</th>
-                <th className="px-4 py-3.5 text-right">İşlemler</th>
+                {canManage && <th className="px-4 py-3.5 text-right">İşlemler</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80">
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan="5" className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={canManage ? 5 : 4} className="px-4 py-10 text-center text-slate-500">
                     Kriterlere uyan sürücü bulunamadı.
                   </td>
                 </tr>
@@ -167,8 +173,24 @@ const DriversManager = ({ drivers = [], vehicles = [], onRefresh }) => {
                 filtered.map((d) => (
                   <tr key={d.id} className="hover:bg-slate-900/60 transition-colors">
                     <td className="px-4 py-3.5 font-semibold text-white">{d.full_name}</td>
-                    <td className="px-4 py-3.5 text-slate-300 font-mono text-xs">{d.phone}</td>
-                    <td className="px-4 py-3.5 text-slate-400 font-mono text-xs">{d.license_no}</td>
+                    <td className="px-4 py-3.5 text-slate-300 font-mono text-xs">
+                      {d.phone ? (
+                        d.phone
+                      ) : (
+                        <span className="text-slate-500" title="Kişisel veri gizlendi">
+                          {isViewer ? '***' : '-'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3.5 text-slate-400 font-mono text-xs">
+                      {d.license_no ? (
+                        d.license_no
+                      ) : (
+                        <span className="text-slate-500" title="Kişisel veri gizlendi">
+                          {isViewer ? '***' : '-'}
+                        </span>
+                      )}
+                    </td>
                     <td className="px-4 py-3.5">
                       {d.vehicle_plate ? (
                         <div className="inline-flex items-center gap-2">
@@ -183,22 +205,24 @@ const DriversManager = ({ drivers = [], vehicles = [], onRefresh }) => {
                         <span className="text-xs text-slate-500 italic">Boşta (Araç atanmadı)</span>
                       )}
                     </td>
-                    <td className="px-4 py-3.5 text-right whitespace-nowrap space-x-2">
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(d)}
-                        className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
-                      >
-                        Düzenle
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(d)}
-                        className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border border-rose-500/30 transition-colors"
-                      >
-                        Sil
-                      </button>
-                    </td>
+                    {canManage && (
+                      <td className="px-4 py-3.5 text-right whitespace-nowrap space-x-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(d)}
+                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
+                        >
+                          Düzenle
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(d)}
+                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border border-rose-500/30 transition-colors"
+                        >
+                          Sil
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))
               )}

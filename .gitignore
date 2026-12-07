@@ -10,11 +10,15 @@ node_modules/
 frontend/dist/
 frontend/dist-ssr/
 
-# Local SQLite databases
+# Local SQLite databases & backups
 *.db
 *.db.*
+*.db-wal
+*.db-shm
+*.bak
 *.sqlite
 *.sqlite3
+.pytest_cache/
 
 # Environment variables
 .env

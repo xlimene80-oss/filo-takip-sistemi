@@ -4,7 +4,8 @@ import 'leaflet/dist/leaflet.css'
 import { API_URL } from '../config'
 import { authFetch } from '../auth'
 
-const GeofencesManager = ({ geofences = [], onRefresh }) => {
+const GeofencesManager = ({ geofences = [], userRole = 'viewer', onRefresh }) => {
+  const canManage = userRole === 'admin' || userRole === 'fleet_manager'
   const mapContainerRef = useRef(null)
   const mapRef = useRef(null)
   const geofenceLayerRef = useRef(null)
@@ -221,7 +222,7 @@ const GeofencesManager = ({ geofences = [], onRefresh }) => {
             <h2 className="text-base font-bold text-white">Bölgeler (Geofence)</h2>
             <p className="text-xs text-slate-400">{safeGeofences.length} tanımlı bölge</p>
           </div>
-          {!isDrawing && (
+          {canManage && !isDrawing && (
             <button
               type="button"
               onClick={startDrawing}
@@ -361,20 +362,24 @@ const GeofencesManager = ({ geofences = [], onRefresh }) => {
                   >
                     Göster
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleToggle(gf)}
-                    className="flex-1 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-semibold"
-                  >
-                    {gf.is_active ? 'Pasif Yap' : 'Aktif Yap'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(gf)}
-                    className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border border-rose-500/30 text-xs font-semibold"
-                  >
-                    Sil
-                  </button>
+                  {canManage && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleToggle(gf)}
+                        className="flex-1 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-semibold"
+                      >
+                        {gf.is_active ? 'Pasif Yap' : 'Aktif Yap'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(gf)}
+                        className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border border-rose-500/30 text-xs font-semibold"
+                      >
+                        Sil
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             ))

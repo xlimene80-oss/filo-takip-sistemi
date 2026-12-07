@@ -23,6 +23,7 @@ const MapView = ({
   selectedVehicle = null,
   history = [],
   playbackPoint = null,
+  userRole = 'viewer',
 }) => {
   const mapContainerRef = useRef(null)
   const mapInstanceRef = useRef(null)
@@ -152,6 +153,12 @@ const MapView = ({
       const safeSpeed = Number(v.speed || 0).toFixed(1)
       const safeAccuracy = Number(v.accuracy || 0).toFixed(1)
 
+      const phoneDisplay = v.driver_phone
+        ? v.driver_phone
+        : v.driver && userRole === 'viewer'
+          ? '***'
+          : '-'
+
       const popupContent = `
         <div style="font-family: system-ui, sans-serif; color: #0f172a; min-width: 215px;">
           <div style="font-weight: 800; font-size: 14px; border-bottom: 1px solid #cbd5e1; padding-bottom: 6px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;">
@@ -160,7 +167,7 @@ const MapView = ({
           </div>
           <div style="font-size: 12px; line-height: 1.65;">
             <div><b>Şoför:</b> ${v.driver || 'Atanmadı'}</div>
-            <div><b>Telefon:</b> ${v.driver_phone || '-'}</div>
+            <div><b>Telefon:</b> ${phoneDisplay}</div>
             <div><b>Araç:</b> ${v.brand || ''} ${v.model || ''} (${v.year || '-'})</div>
             <div><b>Anlık Hız:</b> <span style="font-size: 14px; font-weight: 800; color: #0284c7;">${safeSpeed} km/s</span></div>
             <div><b>Kontak:</b> <span style="font-weight: 700; color: ${v.ignition ? '#059669' : '#e11d48'};">${v.ignition ? 'Açık' : 'Kapalı / Park'}</span></div>
@@ -180,7 +187,7 @@ const MapView = ({
         markersRef.current[v.id] = marker
       }
     })
-  }, [vehicles, filter, selectedVehicle])
+  }, [vehicles, filter, selectedVehicle, userRole])
 
   // Pan to selected vehicle and open its popup
   useEffect(() => {

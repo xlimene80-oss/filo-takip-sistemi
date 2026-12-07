@@ -1,69 +1,16 @@
 from datetime import date, timedelta
-from db import SessionLocal, init_db
-from models import User, Vehicle, Driver, LiveLocation, Geofence
-from security import hash_password
+import os
+import sys
 
-DEFAULT_LEGACY_GEOFENCE_NAMES = (
-    "Şehitkamil Depo Bölgesi",
-    "Organize Sanayi Bölgesi (OSB)",
-)
+from db import SessionLocal, run_migrations, utcnow
+from models import Organization, Vehicle, Driver, LiveLocation
 
 
-def remove_default_seed_geofences(db):
-    """Removes legacy default depot geofences so vehicles roam freely on the live map."""
-    deleted = (
-        db.query(Geofence)
-        .filter(Geofence.name.in_(DEFAULT_LEGACY_GEOFENCE_NAMES))
-        .delete(synchronize_session=False)
-    )
-    if deleted:
-        db.commit()
-
-
-def ensure_default_users(db):
-    """Ensures the default SaaS admin & viewer accounts exist even on pre-seeded databases."""
-    admin = db.query(User).filter(User.email == "admin@filotakip.com").first()
-    if not admin:
-        legacy_admin = db.query(User).filter(User.username == "admin").first()
-        if legacy_admin:
-            legacy_admin.email = "admin@filotakip.com"
-            legacy_admin.full_name = "Sistem Yöneticisi"
-            legacy_admin.hashed_password = hash_password("Admin123!")
-            legacy_admin.role = "admin"
-            legacy_admin.is_active = True
-        else:
-            db.add(
-                User(
-                    username="admin",
-                    email="admin@filotakip.com",
-                    full_name="Sistem Yöneticisi",
-                    hashed_password=hash_password("Admin123!"),
-                    role="admin",
-                    is_active=True,
-                )
-            )
-
-    viewer = db.query(User).filter(User.email == "izleyici@filotakip.com").first()
-    if not viewer:
-        legacy_viewer = db.query(User).filter(User.username == "izleyici").first()
-        if legacy_viewer:
-            legacy_viewer.email = "izleyici@filotakip.com"
-            legacy_viewer.full_name = "Operasyon İzleyici"
-            legacy_viewer.hashed_password = hash_password("Viewer123!")
-            legacy_viewer.role = "viewer"
-            legacy_viewer.is_active = True
-        else:
-            db.add(
-                User(
-                    username="izleyici",
-                    email="izleyici@filotakip.com",
-                    full_name="Operasyon İzleyici",
-                    hashed_password=hash_password("Viewer123!"),
-                    role="viewer",
-                    is_active=True,
-                )
-            )
-    db.commit()
+def is_demo_seed_allowed() -> bool:
+    """Demo seed is strictly allowed only when APP_ENV=development and SEED_DEMO=1."""
+    app_env = (os.getenv("APP_ENV") or "production").strip().lower()
+    seed_demo = (os.getenv("SEED_DEMO") or "").strip()
+    return app_env == "development" and seed_demo == "1"
 
 
 def _default_vehicle_maintenance_profile(idx: int, v_model: str, today: date):
@@ -126,16 +73,25 @@ def backfill_vehicle_maintenance_defaults(db):
 
 
 def seed_data():
-    init_db()
+    if not is_demo_seed_allowed():
+        raise RuntimeError(
+            "Demo seed devre dışı. Yalnızca APP_ENV=development ve SEED_DEMO=1 iken çalıştırılabilir."
+        )
+
+    run_migrations()
     db = SessionLocal()
     try:
-        ensure_default_users(db)
-        remove_default_seed_geofences(db)
-
         if db.query(Vehicle).first():
             backfill_vehicle_maintenance_defaults(db)
             print("Database already seeded.")
             return
+
+        org = db.query(Organization).filter(Organization.slug == "default").first()
+        if not org:
+            org = Organization(name="Varsayılan Organizasyon", slug="default", is_active=True)
+            db.add(org)
+            db.commit()
+            db.refresh(org)
 
         print("Seeding database...")
 
@@ -172,6 +128,7 @@ def seed_data():
             )
 
             vehicle = Vehicle(
+                organization_id=org.id,
                 plate=plate,
                 brand=v_brand,
                 model=v_model,
@@ -191,6 +148,7 @@ def seed_data():
             db.refresh(vehicle)
 
             driver = Driver(
+                organization_id=org.id,
                 full_name=driver_names[i],
                 phone=f"0532 555 {10 + i:02d} {20 + i:02d}",
                 license_no=f"TR-{27000 + i}",
@@ -204,6 +162,7 @@ def seed_data():
             speed = 45.0 if status == "active" else (0.0 if status in ["offline", "alarm"] else 5.2)
             ignition = False if status == "offline" else True
 
+            now = utcnow()
             loc = LiveLocation(
                 vehicle_id=vehicle.id,
                 latitude=37.0662 + lat_offset,
@@ -213,6 +172,10 @@ def seed_data():
                 ignition=ignition,
                 accuracy=5.0,
                 is_mock=False,
+                device_time=now,
+                last_seen_at=now,
+                ignition_changed_at=now,
+                last_updated=now,
             )
             db.add(loc)
 
@@ -226,4 +189,8 @@ def seed_data():
 
 
 if __name__ == "__main__":
-    seed_data()
+    try:
+        seed_data()
+    except RuntimeError as exc:
+        print(f"HATA: {exc}", file=sys.stderr)
+        sys.exit(1)

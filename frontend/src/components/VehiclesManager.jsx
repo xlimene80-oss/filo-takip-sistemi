@@ -57,7 +57,22 @@ const renderDocBadge = (label, status, daysLeft, dateStr) => {
   return null
 }
 
-const VehiclesManager = ({ vehicles = [], onRefresh }) => {
+const formatKeyTime = (isoStr) => {
+  if (!isoStr) return 'Henüz kullanılmadı'
+  const d = new Date(isoStr.endsWith('Z') ? isoStr : `${isoStr}Z`)
+  if (Number.isNaN(d.getTime())) return isoStr
+  return d.toLocaleString('tr-TR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+const VehiclesManager = ({ vehicles = [], userRole = 'viewer', onRefresh }) => {
+  const canManage = userRole === 'admin' || userRole === 'fleet_manager'
+  const isViewer = userRole === 'viewer'
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
   const [modalOpen, setModalOpen] = useState(false)
@@ -66,11 +81,135 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
 
+  // Per-Vehicle Device API Key Management State (admin / fleet_manager)
+  const [keyModalVehicle, setKeyModalVehicle] = useState(null)
+  const [deviceKeyMeta, setDeviceKeyMeta] = useState(null)
+  const [deviceKeyLoading, setDeviceKeyLoading] = useState(false)
+  const [deviceKeyBusy, setDeviceKeyBusy] = useState(false)
+  const [deviceKeyError, setDeviceKeyError] = useState('')
+  const [generatedRawKey, setGeneratedRawKey] = useState('')
+  const [keyCopied, setKeyCopied] = useState(false)
+
   // Dual-Mode QR Modal State (Direct Pair vs Install + Pair)
   const [qrVehicle, setQrVehicle] = useState(null)
   const [qrMode, setQrMode] = useState('direct') // 'direct' | 'install'
   const [copiedMsg, setCopiedMsg] = useState('')
   const qrContainerRef = useRef(null)
+
+  const loadDeviceKeyMetadata = async (vehicleId) => {
+    if (!canManage || !vehicleId) return
+    setDeviceKeyLoading(true)
+    setDeviceKeyError('')
+    try {
+      const res = await authFetch(`${API_URL}/api/vehicles/${vehicleId}/device-key`)
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setDeviceKeyError(data.detail || 'Cihaz anahtarı bilgisi alınamadı.')
+        setDeviceKeyMeta(null)
+        return
+      }
+      setDeviceKeyMeta(data)
+    } catch {
+      setDeviceKeyError('Sunucuya bağlanılamadı.')
+      setDeviceKeyMeta(null)
+    } finally {
+      setDeviceKeyLoading(false)
+    }
+  }
+
+  const openDeviceKeyModal = (v) => {
+    if (!canManage) return
+    setKeyModalVehicle(v)
+    setDeviceKeyMeta(null)
+    setGeneratedRawKey('')
+    setKeyCopied(false)
+    setDeviceKeyError('')
+    loadDeviceKeyMetadata(v.id)
+  }
+
+  const handleGenerateOrRotateKey = async (targetVehicle) => {
+    if (!canManage || !targetVehicle) return
+    if (
+      deviceKeyMeta?.has_active_key &&
+      !window.confirm(
+        `${targetVehicle.plate} için mevcut cihaz anahtarı iptal edilip yeni bir anahtar üretilecek. Eski anahtarı kullanan cihazlar veri gönderemeyecektir. Devam edilsin mi?`
+      )
+    ) {
+      return
+    }
+    setDeviceKeyBusy(true)
+    setDeviceKeyError('')
+    setKeyCopied(false)
+    try {
+      const res = await authFetch(`${API_URL}/api/vehicles/${targetVehicle.id}/device-key`, {
+        method: 'POST',
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setDeviceKeyError(data.detail || 'Cihaz anahtarı üretilemedi.')
+        return
+      }
+      setGeneratedRawKey(data.api_key || '')
+      setDeviceKeyMeta({
+        vehicle_id: targetVehicle.id,
+        has_active_key: true,
+        key_prefix: data.key_prefix,
+        created_at: data.created_at,
+        last_used_at: null,
+      })
+    } catch {
+      setDeviceKeyError('Sunucuya bağlanılamadı.')
+    } finally {
+      setDeviceKeyBusy(false)
+    }
+  }
+
+  const handleRevokeDeviceKey = async (targetVehicle) => {
+    if (!canManage || !targetVehicle) return
+    if (
+      !window.confirm(
+        `${targetVehicle.plate} aracının aktif cihaz API anahtarını iptal etmek istediğinize emin misiniz? Bu araçtan artık konum kabul edilmeyecektir.`
+      )
+    ) {
+      return
+    }
+    setDeviceKeyBusy(true)
+    setDeviceKeyError('')
+    try {
+      const res = await authFetch(`${API_URL}/api/vehicles/${targetVehicle.id}/device-key`, {
+        method: 'DELETE',
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setDeviceKeyError(data.detail || 'Cihaz anahtarı iptal edilemedi.')
+        return
+      }
+      setGeneratedRawKey('')
+      setKeyCopied(false)
+      setDeviceKeyMeta({
+        vehicle_id: targetVehicle.id,
+        has_active_key: false,
+        key_prefix: null,
+        created_at: null,
+        last_used_at: null,
+      })
+    } catch {
+      setDeviceKeyError('Sunucuya bağlanılamadı.')
+    } finally {
+      setDeviceKeyBusy(false)
+    }
+  }
+
+  const handleCopyRawKey = async () => {
+    if (!generatedRawKey) return
+    try {
+      await navigator.clipboard.writeText(generatedRawKey)
+      setKeyCopied(true)
+      setTimeout(() => setKeyCopied(false), 2500)
+    } catch {
+      setKeyCopied(false)
+    }
+  }
 
   const safeVehicles = Array.isArray(vehicles) ? vehicles : []
   const filtered = safeVehicles.filter((v) => {
@@ -95,13 +234,18 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
   })
 
   const openCreateModal = () => {
+    if (!canManage) return
     setEditingVehicle(null)
     setForm(emptyForm)
+    setDeviceKeyMeta(null)
+    setGeneratedRawKey('')
+    setDeviceKeyError('')
     setError('')
     setModalOpen(true)
   }
 
   const openEditModal = (v) => {
+    if (!canManage) return
     setEditingVehicle(v)
     setForm({
       plate: v.plate || '',
@@ -116,8 +260,12 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
       insurance_date: v.insurance_expiry_date || v.insurance_date || '',
       next_maintenance_km: v.next_maintenance_km != null ? String(v.next_maintenance_km) : '',
     })
+    setGeneratedRawKey('')
+    setKeyCopied(false)
+    setDeviceKeyError('')
     setError('')
     setModalOpen(true)
+    loadDeviceKeyMetadata(v.id)
   }
 
   const handleSubmit = async (e) => {
@@ -304,13 +452,15 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
             sürelerini yönetin.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm shadow-lg shadow-emerald-950/50 transition-colors self-start md:self-auto"
-        >
-          + Yeni Araç Ekle
-        </button>
+        {canManage && (
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm shadow-lg shadow-emerald-950/50 transition-colors self-start md:self-auto"
+          >
+            + Yeni Araç Ekle
+          </button>
+        )}
       </div>
 
       {/* Filters */}
@@ -378,9 +528,13 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                         {v.driver ? (
                           <div>
                             <div className="text-slate-200 font-medium">{v.driver}</div>
-                            {v.driver_phone && (
-                              <div className="text-xs text-slate-500">{v.driver_phone}</div>
-                            )}
+                            {v.driver_phone ? (
+                              <div className="text-xs text-slate-500 font-mono">{v.driver_phone}</div>
+                            ) : isViewer ? (
+                              <div className="text-xs text-slate-600 font-mono" title="Kişisel veri gizlendi">
+                                ***
+                              </div>
+                            ) : null}
                           </div>
                         ) : (
                           <span className="text-xs text-slate-500 italic">Atanmadı</span>
@@ -430,20 +584,31 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                         >
                           QR Kod
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(v)}
-                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
-                        >
-                          Düzenle
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(v)}
-                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border border-rose-500/30 transition-colors"
-                        >
-                          Sil
-                        </button>
+                        {canManage && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openDeviceKeyModal(v)}
+                              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/35 transition-colors"
+                            >
+                              Cihaz Anahtarı
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(v)}
+                              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
+                            >
+                              Düzenle
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(v)}
+                              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border border-rose-500/30 transition-colors"
+                            >
+                              Sil
+                            </button>
+                          </>
+                        )}
                       </td>
                     </tr>
                   )
@@ -757,6 +922,95 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                 </div>
               </div>
 
+              {/* Per-Vehicle Device API Key Section (only in Edit mode for admin / fleet_manager) */}
+              {editingVehicle && canManage && (
+                <div className="pt-3 border-t border-slate-800 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-sky-400 uppercase tracking-wider">
+                      Cihaz API Anahtarı (X-API-Key)
+                    </div>
+                    {deviceKeyMeta?.has_active_key ? (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                        Aktif ({deviceKeyMeta.key_prefix}...)
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700">
+                        Anahtar Yok
+                      </span>
+                    )}
+                  </div>
+
+                  {deviceKeyLoading ? (
+                    <div className="text-xs text-slate-400">Anahtar durumu yükleniyor...</div>
+                  ) : (
+                    <>
+                      {deviceKeyError && (
+                        <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300">
+                          {deviceKeyError}
+                        </div>
+                      )}
+
+                      {deviceKeyMeta?.has_active_key && (
+                        <div className="text-[11px] text-slate-400 bg-slate-900/80 border border-slate-800 rounded-xl px-3 py-2 flex flex-wrap justify-between gap-2">
+                          <span>
+                            Önek: <b className="font-mono text-slate-200">{deviceKeyMeta.key_prefix}…</b>
+                          </span>
+                          <span>Son Kullanım: {formatKeyTime(deviceKeyMeta.last_used_at)}</span>
+                        </div>
+                      )}
+
+                      {generatedRawKey && (
+                        <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/40 space-y-2">
+                          <div className="text-[11px] font-bold text-emerald-300">
+                            Yeni Cihaz Anahtarı (Tek Seferlik Gösterim)
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <code className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-emerald-300 font-mono break-all select-all">
+                              {generatedRawKey}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={handleCopyRawKey}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0"
+                            >
+                              {keyCopied ? 'Kopyalandı!' : 'Kopyala'}
+                            </button>
+                          </div>
+                          <p className="text-[10px] text-amber-300">
+                            Güvenlik gereği bu pencere kapandıktan sonra anahtar tekrar görüntülenemez.
+                          </p>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={deviceKeyBusy}
+                          onClick={() => handleGenerateOrRotateKey(editingVehicle)}
+                          className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold"
+                        >
+                          {deviceKeyBusy
+                            ? 'İşleniyor...'
+                            : deviceKeyMeta?.has_active_key
+                              ? 'Anahtarı Yenile'
+                              : 'Cihaz Anahtarı Üret'}
+                        </button>
+                        {deviceKeyMeta?.has_active_key && (
+                          <button
+                            type="button"
+                            disabled={deviceKeyBusy}
+                            onClick={() => handleRevokeDeviceKey(editingVehicle)}
+                            className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-50 text-rose-300 border border-rose-500/35 text-xs font-bold"
+                          >
+                            Anahtarı İptal Et
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -774,6 +1028,137 @@ const VehiclesManager = ({ vehicles = [], onRefresh }) => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Dedicated Per-Vehicle Device API Key Modal */}
+      {keyModalVehicle && canManage && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-950 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/90">
+              <div>
+                <h3 className="font-bold text-white">Cihaz API Anahtarı Yönetimi</h3>
+                <p className="text-xs text-slate-400 font-mono">
+                  {keyModalVehicle.plate} · {keyModalVehicle.brand} {keyModalVehicle.model}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setKeyModalVehicle(null)}
+                className="text-slate-400 hover:text-white text-xl leading-none"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {deviceKeyError && (
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300">
+                  {deviceKeyError}
+                </div>
+              )}
+
+              {deviceKeyLoading ? (
+                <div className="text-xs text-slate-400 py-4 text-center">
+                  Anahtar bilgileri yükleniyor...
+                </div>
+              ) : (
+                <>
+                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5 space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">Durum</span>
+                      {deviceKeyMeta?.has_active_key ? (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
+                          AKTİF ANAHTAR VAR
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700">
+                          ANAHTAR TANIMSIZ
+                        </span>
+                      )}
+                    </div>
+                    {deviceKeyMeta?.has_active_key && (
+                      <>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">Anahtar Öneki</span>
+                          <span className="font-mono font-bold text-white">
+                            {deviceKeyMeta.key_prefix}…
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">Oluşturulma</span>
+                          <span className="text-slate-300 font-mono text-[11px]">
+                            {formatKeyTime(deviceKeyMeta.created_at)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">Son Kullanım</span>
+                          <span className="text-slate-300 font-mono text-[11px]">
+                            {formatKeyTime(deviceKeyMeta.last_used_at)}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  {generatedRawKey && (
+                    <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/40 space-y-2.5">
+                      <div className="text-xs font-bold text-emerald-300">
+                        Yeni Cihaz API Anahtarı (Yalnızca 1 Kez Gösterilir)
+                      </div>
+                      <div className="bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-emerald-300 font-mono break-all select-all">
+                        {generatedRawKey}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleCopyRawKey}
+                        className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors"
+                      >
+                        {keyCopied ? 'Anahtar Panoya Kopyalandı ✓' : 'Anahtarı Kopyala'}
+                      </button>
+                      <p className="text-[11px] text-amber-300">
+                        Bu anahtarı yalnızca <b>{keyModalVehicle.plate}</b> aracının Sürücü
+                        Terminali&apos;ne (`/driver`) girin. Pencere kapatılınca tekrar
+                        gösterilmeyecektir.
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={deviceKeyBusy}
+                      onClick={() => handleGenerateOrRotateKey(keyModalVehicle)}
+                      className="flex-1 py-2.5 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold transition-colors"
+                    >
+                      {deviceKeyBusy
+                        ? 'İşleniyor...'
+                        : deviceKeyMeta?.has_active_key
+                          ? 'Anahtarı Yenile'
+                          : 'Anahtar Üret'}
+                    </button>
+                    {deviceKeyMeta?.has_active_key && (
+                      <button
+                        type="button"
+                        disabled={deviceKeyBusy}
+                        onClick={() => handleRevokeDeviceKey(keyModalVehicle)}
+                        className="py-2.5 px-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-50 text-rose-300 border border-rose-500/35 text-xs font-bold transition-colors"
+                      >
+                        İptal Et
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setKeyModalVehicle(null)}
+                      className="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
+                    >
+                      Kapat
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}

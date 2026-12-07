@@ -17,8 +17,12 @@ import { API_URL, WS_URL } from './config'
 import {
   authFetch,
   clearStoredToken,
+  getStoredRefreshToken,
   getStoredToken,
-  setStoredToken,
+  logoutSession,
+  refreshAccessToken,
+  setStoredAuthTokens,
+  setTokenRefreshedHandler,
   setUnauthorizedHandler,
 } from './auth'
 import './index.css'
@@ -70,10 +74,18 @@ const NAV_TABS = [
   },
 ]
 
+const ROLE_LABELS = {
+  admin: { label: 'Yönetici', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
+  fleet_manager: { label: 'Filo Yöneticisi', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/40' },
+  viewer: { label: 'İzleyici', cls: 'bg-slate-700/80 text-slate-300 border-slate-600' },
+}
+
 function App() {
   const [authToken, setAuthToken] = useState(() => getStoredToken())
   const [currentUser, setCurrentUser] = useState(null)
-  const [authChecking, setAuthChecking] = useState(() => Boolean(getStoredToken()))
+  const [authChecking, setAuthChecking] = useState(() =>
+    Boolean(getStoredToken() || getStoredRefreshToken())
+  )
   const [guestView, setGuestView] = useState('landing') // 'landing' | 'login'
   const [prefillDemo, setPrefillDemo] = useState(false)
 
@@ -102,11 +114,17 @@ function App() {
   const [historyStartDate, setHistoryStartDate] = useState(defaultRange.start)
   const [historyEndDate, setHistoryEndDate] = useState(defaultRange.end)
 
-  const handleLogout = useCallback((showLogin = false) => {
-    clearStoredToken()
+  const handleLogout = useCallback(async (showLogin = false, { notifyServer = false } = {}) => {
+    if (notifyServer) {
+      await logoutSession()
+    } else {
+      clearStoredToken()
+    }
     setAuthToken('')
     setCurrentUser(null)
     setWsConnected(false)
+    setSettingsModalOpen(false)
+    setAlertSettings(null)
     setVehicles([])
     setDrivers([])
     setGeofences([])
@@ -118,17 +136,26 @@ function App() {
     setGuestView(showLogin ? 'login' : 'landing')
   }, [])
 
-  // Register global 401 handler
+  // Register global 401 & background token refresh handlers
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      handleLogout(true)
+      handleLogout(true, { notifyServer: false })
     })
-    return () => setUnauthorizedHandler(null)
+    setTokenRefreshedHandler((newToken, refreshedUser) => {
+      setAuthToken(newToken)
+      if (refreshedUser && refreshedUser.id) {
+        setCurrentUser(refreshedUser)
+      }
+    })
+    return () => {
+      setUnauthorizedHandler(null)
+      setTokenRefreshedHandler(null)
+    }
   }, [handleLogout])
 
-  // Validate stored token on mount
+  // Validate stored token (or refresh silently via stored refresh token) on mount
   useEffect(() => {
-    if (!authToken) {
+    if (!authToken && !getStoredRefreshToken()) {
       setAuthChecking(false)
       return
     }
@@ -143,13 +170,14 @@ function App() {
       .then((user) => {
         if (cancelled) return
         if (user && user.id) {
+          setAuthToken(getStoredToken())
           setCurrentUser(user)
         } else {
-          handleLogout(false)
+          handleLogout(false, { notifyServer: false })
         }
       })
       .catch(() => {
-        if (!cancelled) handleLogout(false)
+        if (!cancelled) handleLogout(false, { notifyServer: false })
       })
       .finally(() => {
         if (!cancelled) setAuthChecking(false)
@@ -160,8 +188,8 @@ function App() {
     }
   }, [authToken, currentUser, handleLogout])
 
-  const handleLoginSuccess = (token, user) => {
-    setStoredToken(token)
+  const handleLoginSuccess = (token, user, refreshToken = '') => {
+    setStoredAuthTokens(token, refreshToken)
     setAuthToken(token)
     setCurrentUser(user || null)
     setPrefillDemo(false)
@@ -265,16 +293,30 @@ function App() {
     }
   }
 
+  const userRole = currentUser?.role || 'viewer'
+  const isAdmin = userRole === 'admin'
+  const canManage = userRole === 'admin' || userRole === 'fleet_manager'
+
   const refreshAllManagementData = useCallback(async () => {
-    await Promise.all([
+    const tasks = [
       fetchVehicles(),
       fetchDrivers(),
       fetchGeofences(),
       fetchAlerts(),
-      fetchSimulationStatus(),
-      fetchAlertSettings(),
-    ])
-  }, [fetchVehicles, fetchDrivers, fetchGeofences, fetchAlerts, fetchSimulationStatus, fetchAlertSettings])
+    ]
+    if (isAdmin) tasks.push(fetchSimulationStatus())
+    if (canManage) tasks.push(fetchAlertSettings())
+    await Promise.all(tasks)
+  }, [
+    fetchVehicles,
+    fetchDrivers,
+    fetchGeofences,
+    fetchAlerts,
+    fetchSimulationStatus,
+    fetchAlertSettings,
+    isAdmin,
+    canManage,
+  ])
 
   // Authenticated Dashboard Bootstrap + Token-Protected WebSocket Auto-Reconnect
   useEffect(() => {
@@ -348,11 +390,18 @@ function App() {
         }
       }
 
-      ws.onclose = (ev) => {
+      ws.onclose = async (ev) => {
         if (isUnmounted) return
         setWsConnected(false)
         if (ev?.code === 4401) {
-          handleLogout(true)
+          const refreshed = await refreshAccessToken()
+          if (isUnmounted) return
+          if (!refreshed) {
+            handleLogout(true, { notifyServer: false })
+            return
+          }
+          clearTimeout(reconnectTimer)
+          reconnectTimer = setTimeout(connectWebSocket, 500)
           return
         }
         clearTimeout(reconnectTimer)
@@ -560,8 +609,17 @@ function App() {
       </nav>
 
       <div className="p-3 border-t border-slate-800 space-y-2">
-        <div className="px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-800">
-          <div className="text-xs font-bold text-white truncate">{currentUser.full_name}</div>
+        <div className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="text-xs font-bold text-white truncate">{currentUser.full_name}</div>
+            <span
+              className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full border shrink-0 ${
+                (ROLE_LABELS[userRole] || ROLE_LABELS.viewer).cls
+              }`}
+            >
+              {(ROLE_LABELS[userRole] || ROLE_LABELS.viewer).label}
+            </span>
+          </div>
           <div className="text-[10px] text-slate-400 truncate font-mono">{currentUser.email}</div>
         </div>
         <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
@@ -628,25 +686,27 @@ function App() {
               <span className="sm:hidden">Kurulum</span>
             </a>
 
-            <button
-              type="button"
-              onClick={handleToggleSimulation}
-              disabled={simulationBusy}
-              title="Sunum Modu: Araçları Gaziantep merkez ve Geofence bölgelerinde canlı hareket ettirir"
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all disabled:opacity-50 ${
-                simulationRunning
-                  ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
-                  : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-emerald-500/40 hover:text-white'
-              }`}
-            >
-              <span
-                className={`w-2.5 h-2.5 rounded-full ${
-                  simulationRunning ? 'bg-emerald-400 animate-ping' : 'bg-slate-500'
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={handleToggleSimulation}
+                disabled={simulationBusy}
+                title="Sunum Modu: Araçları Gaziantep merkez ve Geofence bölgelerinde canlı hareket ettirir"
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all disabled:opacity-50 ${
+                  simulationRunning
+                    ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-emerald-500/40 hover:text-white'
                 }`}
-              />
-              <span className="hidden sm:inline">Canlı Simülasyon:</span>
-              <span>{simulationRunning ? 'Açık' : 'Kapalı'}</span>
-            </button>
+              >
+                <span
+                  className={`w-2.5 h-2.5 rounded-full ${
+                    simulationRunning ? 'bg-emerald-400 animate-ping' : 'bg-slate-500'
+                  }`}
+                />
+                <span className="hidden sm:inline">Canlı Simülasyon:</span>
+                <span>{simulationRunning ? 'Açık' : 'Kapalı'}</span>
+              </button>
+            )}
 
             <div className="hidden xl:flex items-center gap-2 px-3 py-1 rounded-full bg-slate-900 border border-slate-800 text-xs">
               <span
@@ -666,31 +726,33 @@ function App() {
               onMarkAllRead={handleMarkAllAlertsRead}
             />
 
-            <button
-              type="button"
-              onClick={() => setSettingsModalOpen(true)}
-              title="Hız Limiti, E-posta ve WhatsApp Bildirim Ayarları"
-              className="p-2 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-200 transition-colors flex items-center justify-center"
-            >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
-                />
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                />
-              </svg>
-            </button>
+            {canManage && (
+              <button
+                type="button"
+                onClick={() => setSettingsModalOpen(true)}
+                title="Hız Limiti, E-posta ve WhatsApp Bildirim Ayarları"
+                className="p-2 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-200 transition-colors flex items-center justify-center"
+              >
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth="2"
+                    d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
+                  />
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth="2"
+                    d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+                  />
+                </svg>
+              </button>
+            )}
 
             <button
               type="button"
-              onClick={() => handleLogout(false)}
+              onClick={() => handleLogout(false, { notifyServer: true })}
               className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-rose-600/20 hover:text-rose-300 hover:border-rose-500/40 border border-slate-700 text-slate-200 text-xs font-bold transition-colors"
             >
               Çıkış Yap
@@ -732,6 +794,7 @@ function App() {
                   setFilter={setFilter}
                   selectedVehicle={selectedVehicle}
                   onVehicleSelect={handleSelectVehicle}
+                  userRole={userRole}
                 />
               </div>
 
@@ -800,6 +863,7 @@ function App() {
                     selectedVehicle={selectedVehicle}
                     history={vehicleHistory}
                     playbackPoint={playbackPoint}
+                    userRole={userRole}
                   />
 
                   {selectedVehicle && (
@@ -828,38 +892,53 @@ function App() {
           )}
 
           {activeTab === 'vehicles' && (
-            <VehiclesManager vehicles={vehicles} onRefresh={refreshAllManagementData} />
+            <VehiclesManager
+              vehicles={vehicles}
+              userRole={userRole}
+              onRefresh={refreshAllManagementData}
+            />
           )}
 
           {activeTab === 'drivers' && (
             <DriversManager
               drivers={drivers}
               vehicles={vehicles}
+              userRole={userRole}
               onRefresh={refreshAllManagementData}
             />
           )}
 
           {activeTab === 'geofences' && (
-            <GeofencesManager geofences={geofences} onRefresh={fetchGeofences} />
+            <GeofencesManager
+              geofences={geofences}
+              userRole={userRole}
+              onRefresh={fetchGeofences}
+            />
           )}
 
           {activeTab === 'reports' && (
             <RouteAndReportsManager
               vehicles={vehicles}
               alertSettings={alertSettings}
-              onOpenSettings={() => setSettingsModalOpen(true)}
+              userRole={userRole}
+              onOpenSettings={canManage ? () => setSettingsModalOpen(true) : null}
             />
           )}
 
           {activeTab === 'maintenance' && (
-            <MaintenanceManager vehicles={vehicles} onRefresh={refreshAllManagementData} />
+            <MaintenanceManager
+              vehicles={vehicles}
+              userRole={userRole}
+              onRefresh={refreshAllManagementData}
+            />
           )}
         </main>
 
         <AlertSettingsModal
-          isOpen={settingsModalOpen}
+          isOpen={canManage && settingsModalOpen}
           onClose={() => setSettingsModalOpen(false)}
           drivers={drivers}
+          userRole={userRole}
           onSaved={async (updated) => {
             setAlertSettings(updated)
             await refreshAllManagementData()

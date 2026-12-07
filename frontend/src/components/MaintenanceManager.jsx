@@ -52,7 +52,8 @@ const renderPolicyBadge = (label, status, daysLeft, dateStr) => {
   return <span className="text-xs text-slate-500 italic">Girilmedi</span>
 }
 
-const MaintenanceManager = ({ vehicles = [], onRefresh }) => {
+const MaintenanceManager = ({ vehicles = [], userRole = 'viewer', onRefresh }) => {
+  const canManage = userRole === 'admin' || userRole === 'fleet_manager'
   const safeVehicles = Array.isArray(vehicles) ? vehicles : []
   const [search, setSearch] = useState('')
   const [filterMode, setFilterMode] = useState('all') // 'all' | 'critical' | 'expiring' | 'maintenance'
@@ -284,13 +285,13 @@ const MaintenanceManager = ({ vehicles = [], onRefresh }) => {
                 <th className="px-4 py-3.5">Bakım Kalan KM</th>
                 <th className="px-4 py-3.5">Sigorta / Kasko</th>
                 <th className="px-4 py-3.5">Muayene</th>
-                <th className="px-4 py-3.5 text-right">İşlem</th>
+                {canManage && <th className="px-4 py-3.5 text-right">İşlem</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80">
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan="6" className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={canManage ? 6 : 5} className="px-4 py-10 text-center text-slate-500">
                     Bu filtreye uyan araç bulunamadı.
                   </td>
                 </tr>
@@ -356,15 +357,17 @@ const MaintenanceManager = ({ vehicles = [], onRefresh }) => {
                         v.inspection_expiry_date
                       )}
                     </td>
-                    <td className="px-4 py-3.5 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => openEdit(v)}
-                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold"
-                      >
-                        Güncelle
-                      </button>
-                    </td>
+                    {canManage && (
+                      <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(v)}
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold"
+                        >
+                          Güncelle
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))
               )}

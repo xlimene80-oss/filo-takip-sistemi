@@ -26,6 +26,41 @@ import {
 // IndexedDB Helper for Offline Black Box Buffer
 const DB_NAME = 'FleetOfflineBuffer'
 const STORE_NAME = 'pending_locations'
+const DEVICE_KEY_STORAGE = 'filo_driver_device_api_key'
+
+const loadInitialDeviceKey = () => {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    const urlKey = (params.get('key') || params.get('api_key') || '').trim()
+    if (urlKey) {
+      localStorage.setItem(DEVICE_KEY_STORAGE, urlKey)
+      params.delete('key')
+      params.delete('api_key')
+      const cleanedQuery = params.toString()
+      const cleanedUrl = `${window.location.pathname}${cleanedQuery ? `?${cleanedQuery}` : ''}`
+      window.history.replaceState({}, '', cleanedUrl)
+      return urlKey
+    }
+    const stored = (localStorage.getItem(DEVICE_KEY_STORAGE) || '').trim()
+    if (stored) return stored
+  } catch {
+    // Ignore storage/URL errors
+  }
+  return (DEVICE_API_KEY || '').trim()
+}
+
+const persistDeviceKey = (key) => {
+  try {
+    const cleaned = (key || '').trim()
+    if (cleaned) {
+      localStorage.setItem(DEVICE_KEY_STORAGE, cleaned)
+    } else {
+      localStorage.removeItem(DEVICE_KEY_STORAGE)
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const initIndexedDB = () => {
   return new Promise((resolve, reject) => {
@@ -79,8 +114,16 @@ const DriverApp = () => {
   const initialSessionRef = useRef(loadShiftSession())
   const savedSession = initialSessionRef.current
 
+  const [deviceApiKey, setDeviceApiKey] = useState(() => loadInitialDeviceKey())
+  const [keyInput, setKeyInput] = useState(() => loadInitialDeviceKey())
+  const [showKeyEditor, setShowKeyEditor] = useState(false)
+  const [keyAuthStatus, setKeyAuthStatus] = useState(() =>
+    loadInitialDeviceKey() ? 'checking' : 'missing'
+  ) // 'missing' | 'checking' | 'connected' | 'unauthorized' | 'error'
+  const [keyAuthError, setKeyAuthError] = useState('')
+
   const [selectedPlate, setSelectedPlate] = useState(savedSession?.selectedPlate || '')
-  const [vehicleId, setVehicleId] = useState(savedSession?.vehicleId || 1)
+  const [vehicleId, setVehicleId] = useState(savedSession?.vehicleId || null)
   const [vehicles, setVehicles] = useState([])
 
   // 24/7 Time-Limit-Free iBeacon State Machine
@@ -116,6 +159,7 @@ const DriverApp = () => {
   const [virtualBeaconPresent, setVirtualBeaconPresent] = useState(true)
 
   // Refs for background callbacks
+  const deviceApiKeyRef = useRef(deviceApiKey)
   const stateRef = useRef(machineState)
   const vehicleIdRef = useRef(vehicleId)
   const pairedBeaconRef = useRef(pairedBeacon)
@@ -125,6 +169,10 @@ const DriverApp = () => {
   const stopGpsRef = useRef(null)
   const stopBleRef = useRef(null)
   const autoResumeTimerRef = useRef(null)
+
+  useEffect(() => {
+    deviceApiKeyRef.current = deviceApiKey
+  }, [deviceApiKey])
 
   useEffect(() => {
     stateRef.current = machineState
@@ -182,15 +230,22 @@ const DriverApp = () => {
 
   // Send iBeacon ping or park-lock event to POST /api/tracking/ping (with offline buffer fallback)
   const dispatchTrackingPing = useCallback(async (pingPayload) => {
+    const activeKey = (deviceApiKeyRef.current || '').trim()
+    if (!activeKey) return
     if (navigator.onLine) {
       try {
         await sendTrackingPing({
           apiUrl: API_URL,
-          apiKey: DEVICE_API_KEY,
+          apiKey: activeKey,
           payload: pingPayload,
         })
         return
-      } catch {
+      } catch (err) {
+        if (String(err?.message || '').includes('401') || String(err?.message || '').includes('403')) {
+          setKeyAuthStatus('unauthorized')
+          setKeyAuthError('Cihaz API anahtarı geçersiz veya iptal edildi. Lütfen yeni anahtar girin.')
+          return
+        }
         // Fall back to offline buffer if coordinates are present
       }
     }
@@ -212,6 +267,8 @@ const DriverApp = () => {
 
   // Sync IndexedDB Buffer to Server
   const syncBufferedLocations = useCallback(async () => {
+    const activeKey = (deviceApiKeyRef.current || '').trim()
+    if (!activeKey) return
     try {
       const pending = await getStoredLocations()
       if (pending && pending.length > 0) {
@@ -220,10 +277,15 @@ const DriverApp = () => {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'X-API-Key': DEVICE_API_KEY,
+            'X-API-Key': activeKey,
           },
           body: JSON.stringify(pending),
         })
+        if (res.status === 401 || res.status === 403) {
+          setKeyAuthStatus('unauthorized')
+          setKeyAuthError('Cihaz API anahtarı geçersiz veya iptal edildi.')
+          return
+        }
         if (res.ok) {
           await clearStoredLocations()
           setBufferCount(0)
@@ -306,7 +368,127 @@ const DriverApp = () => {
     [dispatchTrackingPing]
   )
 
-  // Initial QR param check + Automatic QR Vehicle Handoff (closes previous vehicle session automatically!)
+  // Verify per-vehicle X-API-Key and load bound vehicle(s)
+  const connectWithDeviceKey = useCallback(
+    async (rawKey, { plateParam = null, vehicleIdParam = null, beaconParam = null } = {}) => {
+      const cleaned = (rawKey || '').trim()
+      if (!cleaned) {
+        setKeyAuthStatus('missing')
+        setKeyAuthError('')
+        setVehicles([])
+        setVehicleId(null)
+        setSelectedPlate('')
+        return false
+      }
+
+      setKeyAuthStatus('checking')
+      setKeyAuthError('')
+      try {
+        const res = await fetch(`${API_URL}/api/device/vehicles`, {
+          headers: { 'X-API-Key': cleaned },
+        })
+        if (res.status === 401 || res.status === 403) {
+          setKeyAuthStatus('unauthorized')
+          setKeyAuthError(
+            'Geçersiz veya iptal edilmiş cihaz API anahtarı. Filo yöneticinizden bu araca özel anahtar alın.'
+          )
+          setVehicles([])
+          setVehicleId(null)
+          setSelectedPlate('')
+          return false
+        }
+        if (!res.ok) {
+          setKeyAuthStatus('error')
+          setKeyAuthError('Sunucu araç bilgisini doğrulayamadı. Lütfen tekrar deneyin.')
+          return false
+        }
+
+        const data = await res.json().catch(() => [])
+        const list = Array.isArray(data) ? data : []
+
+        persistDeviceKey(cleaned)
+        setDeviceApiKey(cleaned)
+        deviceApiKeyRef.current = cleaned
+        setKeyInput(cleaned)
+        setShowKeyEditor(false)
+        setVehicles(list)
+        setKeyAuthStatus('connected')
+
+        if (list.length === 1) {
+          // Per-vehicle key mode: strictly bound to this single vehicle
+          const bound = list[0]
+          setVehicleId(bound.id)
+          setSelectedPlate(bound.plate || '')
+          if (beaconParam) {
+            setPairedBeacon({
+              id: beaconParam,
+              uuid: DEFAULT_IBEACON_UUID,
+              name: beaconParam,
+              platform: usingCapacitor ? 'capacitor' : 'qr-paired',
+            })
+          }
+          appendLog(`Cihaz anahtarı doğrulandı → ${bound.plate} aracına bağlandı.`)
+          return true
+        }
+
+        if (list.length > 1) {
+          const handoff = resolveQrVehicleHandoff(
+            initialSessionRef.current,
+            plateParam,
+            vehicleIdParam,
+            list
+          )
+
+          if (handoff.switched && handoff.previousSession && handoff.nextVehicle) {
+            await closeVehicleSessionRemote(
+              handoff.previousSession.vehicleId,
+              handoff.previousSession.lastCoords || handoff.previousSession.lockedParkCoords
+            )
+            clearShiftSession()
+
+            const nextV = handoff.nextVehicle
+            const now = Date.now()
+            setVehicleId(nextV.id)
+            setSelectedPlate(nextV.plate || '')
+            setLockedParkCoords(null)
+            setLastCoords(null)
+            setSpeed(0)
+            setVirtualBeaconPresent(true)
+            setLastBeaconSeenAt(now)
+            lastBeaconSeenRef.current = now
+            setPairedBeacon({
+              id: beaconParam || `IBEACON-${nextV.id}`,
+              uuid: DEFAULT_IBEACON_UUID,
+              name: beaconParam || `${nextV.plate} iBeacon`,
+              platform: usingCapacitor ? 'capacitor' : 'qr-paired',
+            })
+            setMachineState(BEACON_STATES.ACTIVE_DRIVING)
+
+            const msg = `QR Geçişi: Önceki araç (${handoff.previousSession.selectedPlate || `#${handoff.previousSession.vehicleId}`}) oturumu otomatik kapatıldı → ${nextV.plate} aracına geçildi.`
+            setHandoffNotice(msg)
+            appendLog(msg)
+            return true
+          }
+
+          if (handoff.nextVehicle) {
+            setVehicleId(handoff.nextVehicle.id)
+            setSelectedPlate(handoff.nextVehicle.plate || '')
+          } else if (!initialSessionRef.current?.vehicleId) {
+            setVehicleId(list[0].id)
+            setSelectedPlate(list[0].plate || '')
+          }
+        }
+        return true
+      } catch {
+        setKeyAuthStatus('error')
+        setKeyAuthError('Sunucuya bağlanılamadı. İnternet bağlantınızı kontrol edin.')
+        return false
+      }
+    },
+    [closeVehicleSessionRemote, usingCapacitor, appendLog]
+  )
+
+  // Initial device key verification + online/offline listeners
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const plateParam = params.get('plate')
@@ -321,70 +503,13 @@ const DriverApp = () => {
       )
     )
 
-    fetch(`${API_URL}/api/device/vehicles`, {
-      headers: { 'X-API-Key': DEVICE_API_KEY },
-    })
-      .then((res) => (res.ok ? res.json() : []))
-      .then(async (data) => {
-        const list = Array.isArray(data) ? data : []
-        setVehicles(list)
-
-        const handoff = resolveQrVehicleHandoff(
-          initialSessionRef.current,
-          plateParam,
-          vehicleIdParam,
-          list
-        )
-
-        if (handoff.switched && handoff.previousSession && handoff.nextVehicle) {
-          // Automatically close previous vehicle's active session & park-lock it
-          await closeVehicleSessionRemote(
-            handoff.previousSession.vehicleId,
-            handoff.previousSession.lastCoords || handoff.previousSession.lockedParkCoords
-          )
-          clearShiftSession()
-
-          const nextV = handoff.nextVehicle
-          const now = Date.now()
-          setVehicleId(nextV.id)
-          setSelectedPlate(nextV.plate || '')
-          setLockedParkCoords(null)
-          setLastCoords(null)
-          setSpeed(0)
-          setVirtualBeaconPresent(true)
-          setLastBeaconSeenAt(now)
-          lastBeaconSeenRef.current = now
-          setPairedBeacon({
-            id: beaconParam || `IBEACON-${nextV.id}`,
-            uuid: DEFAULT_IBEACON_UUID,
-            name: beaconParam || `${nextV.plate} iBeacon`,
-            platform: usingCapacitor ? 'capacitor' : 'qr-paired',
-          })
-          setMachineState(BEACON_STATES.ACTIVE_DRIVING)
-
-          const msg = `QR Geçişi: Önceki araç (${handoff.previousSession.selectedPlate || `#${handoff.previousSession.vehicleId}`}) oturumu otomatik kapatıldı → ${nextV.plate} aracına geçildi.`
-          setHandoffNotice(msg)
-          appendLog(msg)
-          return
-        }
-
-        if (handoff.nextVehicle) {
-          setVehicleId(handoff.nextVehicle.id)
-          setSelectedPlate(handoff.nextVehicle.plate || '')
-          if (beaconParam) {
-            setPairedBeacon({
-              id: beaconParam,
-              uuid: DEFAULT_IBEACON_UUID,
-              name: beaconParam,
-              platform: usingCapacitor ? 'capacitor' : 'qr-paired',
-            })
-          }
-        } else if (!initialSessionRef.current?.vehicleId && list.length > 0) {
-          setVehicleId(list[0].id)
-          setSelectedPlate(list[0].plate || '')
-        }
+    if (deviceApiKeyRef.current) {
+      connectWithDeviceKey(deviceApiKeyRef.current, {
+        plateParam,
+        vehicleIdParam,
+        beaconParam,
       })
-      .catch(() => {})
+    }
 
     const handleOnline = () => {
       setIsOnline(true)
@@ -398,7 +523,7 @@ const DriverApp = () => {
       window.removeEventListener('online', handleOnline)
       window.removeEventListener('offline', handleOffline)
     }
-  }, [syncBufferedLocations, closeVehicleSessionRemote, usingCapacitor, appendLog])
+  }, [connectWithDeviceKey, syncBufferedLocations])
 
   // DURUM B — STANDBY_PARKED (didExitRegion / 45s no beacon -> Lock park point & STOP GPS completely)
   const enterStandbyParked = useCallback(
@@ -698,7 +823,36 @@ const DriverApp = () => {
     }
   }
 
+  const handleSaveDeviceKey = async (e) => {
+    e.preventDefault()
+    if (machineState !== BEACON_STATES.IDLE) {
+      await endPairingCompletely('Cihaz API anahtarı değiştirildiği için önceki oturum kapatıldı.')
+    }
+    await connectWithDeviceKey(keyInput)
+  }
+
+  const handleClearDeviceKey = async () => {
+    if (machineState !== BEACON_STATES.IDLE) {
+      await endPairingCompletely('Cihaz API anahtarı kaldırıldı.')
+    }
+    persistDeviceKey('')
+    setDeviceApiKey('')
+    deviceApiKeyRef.current = ''
+    setKeyInput('')
+    setVehicles([])
+    setVehicleId(null)
+    setSelectedPlate('')
+    setKeyAuthStatus('missing')
+    setKeyAuthError('')
+    setShowKeyEditor(false)
+  }
+
   const handleStartTracking = async () => {
+    if (keyAuthStatus !== 'connected' || vehicleId == null) {
+      setKeyAuthError('Takibi başlatmak için geçerli bir araç cihaz API anahtarı bağlayın.')
+      setShowKeyEditor(true)
+      return
+    }
     const now = Date.now()
     setBeaconNotice('')
     setHandoffNotice('')
@@ -791,39 +945,119 @@ const DriverApp = () => {
           <div className="text-[11px] opacity-90 mt-0.5">{meta.subtitle}</div>
         </div>
 
-        {/* Vehicle Picker (Allows live handoff to another vehicle!) */}
+        {/* Per-Vehicle Device API Key Setup / Bound Vehicle Card */}
         <div className="w-full space-y-2.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <label className="block text-[11px] font-semibold text-slate-400">
-              EŞLEŞTİRİLEN ARAÇ / PLAKA (7/24)
+              BAĞLI ARAÇ &amp; CİHAZ KİMLİĞİ
             </label>
-            <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-              SAAT SINIRI YOK
-            </span>
+            <div className="flex items-center gap-1.5">
+              {keyAuthStatus === 'connected' && (
+                <button
+                  type="button"
+                  onClick={() => setShowKeyEditor((prev) => !prev)}
+                  className="text-[10px] font-bold text-sky-400 hover:text-sky-300 px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30"
+                >
+                  {showKeyEditor ? 'Kapat' : 'Anahtarı Değiştir'}
+                </button>
+              )}
+              <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded-full">
+                SAAT SINIRI YOK
+              </span>
+            </div>
           </div>
 
-          <select
-            value={vehicleId}
-            onChange={(e) => {
-              const id = Number(e.target.value)
-              if (isPairedActive) {
-                handleSwitchVehicle(id)
-              } else {
-                setVehicleId(id)
-                const v = vehicles.find((item) => item.id === id)
-                if (v) setSelectedPlate(v.plate)
-              }
-            }}
-            className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-emerald-400 font-mono text-base font-bold focus:outline-none focus:border-emerald-500"
-          >
-            {(Array.isArray(vehicles) ? vehicles : []).map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.plate || '-'} - {v.brand || ''} {v.model || ''}
-              </option>
-            ))}
-          </select>
+          {(keyAuthStatus !== 'connected' || showKeyEditor) && (
+            <form
+              onSubmit={handleSaveDeviceKey}
+              className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2.5"
+            >
+              <div className="text-[11px] font-bold text-slate-200">
+                Araca Özel Cihaz API Anahtarı (X-API-Key)
+              </div>
+              <input
+                type="password"
+                value={keyInput}
+                onChange={(e) => setKeyInput(e.target.value)}
+                placeholder="flk_..."
+                autoComplete="off"
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white font-mono placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+              />
+              {keyAuthError && (
+                <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/35 rounded-lg px-2.5 py-1.5">
+                  {keyAuthError}
+                </div>
+              )}
+              <div className="flex gap-2">
+                <button
+                  type="submit"
+                  disabled={keyAuthStatus === 'checking' || !keyInput.trim()}
+                  className="flex-1 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold"
+                >
+                  {keyAuthStatus === 'checking' ? 'Doğrulanıyor...' : 'Anahtar ile Bağlan'}
+                </button>
+                {deviceApiKey && (
+                  <button
+                    type="button"
+                    onClick={handleClearDeviceKey}
+                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 border border-slate-700 text-xs font-semibold"
+                  >
+                    Temizle
+                  </button>
+                )}
+              </div>
+              <p className="text-[10px] text-slate-500">
+                Anahtarınızı Filo Paneli → Araçlar → Cihaz Anahtarı bölümünden alabilirsiniz.
+              </p>
+            </form>
+          )}
 
-          {isPairedActive && (
+          {keyAuthStatus === 'connected' && vehicles.length === 1 && (
+            <div className="w-full bg-slate-950 border border-emerald-500/40 rounded-xl p-3 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-lg font-mono font-black text-emerald-400 truncate">
+                  {vehicles[0].plate || '-'}
+                </div>
+                <div className="text-xs text-slate-300 truncate">
+                  {vehicles[0].brand || ''} {vehicles[0].model || ''}{' '}
+                  {vehicles[0].year ? `(${vehicles[0].year})` : ''}
+                </div>
+              </div>
+              <div className="text-right shrink-0">
+                <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                  DOĞRULANDI
+                </span>
+                <div className="text-[10px] font-mono text-slate-500 mt-1">
+                  {deviceApiKey.slice(0, 10)}…
+                </div>
+              </div>
+            </div>
+          )}
+
+          {keyAuthStatus === 'connected' && vehicles.length > 1 && (
+            <select
+              value={vehicleId || ''}
+              onChange={(e) => {
+                const id = Number(e.target.value)
+                if (isPairedActive) {
+                  handleSwitchVehicle(id)
+                } else {
+                  setVehicleId(id)
+                  const v = vehicles.find((item) => item.id === id)
+                  if (v) setSelectedPlate(v.plate)
+                }
+              }}
+              className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-emerald-400 font-mono text-base font-bold focus:outline-none focus:border-emerald-500"
+            >
+              {vehicles.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.plate || '-'} - {v.brand || ''} {v.model || ''}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {isPairedActive && vehicles.length > 1 && (
             <p className="text-[10px] text-slate-400">
               Farklı bir araç seçtiğinizde veya başka aracın QR kodunu okuttuğunuzda önceki araç
               oturumu otomatik park kilidiyle kapatılıp yeni araca geçilir.
@@ -916,8 +1150,9 @@ const DriverApp = () => {
         {!isPairedActive ? (
           <button
             type="button"
+            disabled={keyAuthStatus !== 'connected' || vehicleId == null}
             onClick={handleStartTracking}
-            className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-extrabold rounded-xl shadow-lg transition-all text-base tracking-wider"
+            className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed active:scale-95 text-white font-extrabold rounded-xl shadow-lg transition-all text-base tracking-wider"
           >
             7/24 iBEACON TAKİBİNİ BAŞLAT
           </button>

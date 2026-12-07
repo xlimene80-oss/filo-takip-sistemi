@@ -7,7 +7,9 @@ const VehicleList = ({
   setFilter,
   selectedVehicle,
   onVehicleSelect,
+  userRole = 'viewer',
 }) => {
+  const isViewer = userRole === 'viewer'
   const [searchTerm, setSearchTerm] = useState('')
   const [showQR, setShowQR] = useState(false)
   const [generatedQR, setGeneratedQR] = useState(null)
@@ -175,11 +177,18 @@ const VehicleList = ({
                     {v.brand || ''} {v.model || ''}
                   </span>
                 </div>
-                {v.driver_phone && (
+                {v.driver_phone ? (
                   <div className="text-[11px] text-slate-500 font-mono mb-1.5">
                     {v.driver_phone}
                   </div>
-                )}
+                ) : v.driver && isViewer ? (
+                  <div
+                    className="text-[11px] text-slate-600 font-mono mb-1.5"
+                    title="Kişisel veri gizlendi"
+                  >
+                    ***
+                  </div>
+                ) : null}
 
                 <div className="flex items-center justify-between pt-2 mt-1.5 border-t border-slate-800/70 text-xs">
                   <div className="flex items-center space-x-1">

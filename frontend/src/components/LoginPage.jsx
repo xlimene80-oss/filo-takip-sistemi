@@ -42,7 +42,7 @@ const LoginPage = ({ prefillDemo = false, onLoginSuccess, onBackToLanding }) => 
         setError('Sunucudan geçerli erişim anahtarı alınamadı.')
         return
       }
-      onLoginSuccess?.(data.access_token, data.user)
+      onLoginSuccess?.(data.access_token, data.user, data.refresh_token || '')
     } catch {
       setError('Sunucuya bağlanılamadı. Backend servisi uyanıyor olabilir, lütfen tekrar deneyin.')
     } finally {
