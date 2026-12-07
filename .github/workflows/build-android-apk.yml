@@ -17,10 +17,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 24
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
@@ -30,23 +30,25 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm install --legacy-peer-deps
 
       - name: Build production web bundle
         working-directory: frontend
+        env:
+          VITE_API_URL: https://filo-takip-backend.onrender.com
+          VITE_ANDROID_APK_URL: https://github.com/xlimene80-oss/filo-takip-sistemi/releases/download/latest/filo-takip.apk
         run: npm run build
 
       - name: Sync Capacitor Android project
         working-directory: frontend
-        run: |
-          if [ ! -d "android" ]; then
-            npx cap add android
-          fi
-          npx cap sync android
+        run: npx cap sync android
 
-      - name: Patch legacy proguard-android.txt for AGP 9 compatibility
+      - name: Patch legacy proguard-android.txt in plugins if present
         run: |
           find frontend/node_modules frontend/android -name "build.gradle" -type f -exec sed -i "s/getDefaultProguardFile('proguard-android.txt')/getDefaultProguardFile('proguard-android-optimize.txt')/g" {} +
           find frontend/node_modules frontend/android -name "build.gradle" -type f -exec sed -i 's/getDefaultProguardFile("proguard-android.txt")/getDefaultProguardFile("proguard-android-optimize.txt")/g' {} +
@@ -59,7 +61,7 @@ jobs:
         run: |
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
 
       - name: Prepare named APK file
         run: |
@@ -79,7 +81,7 @@ jobs:
           tag_name: latest
           name: Filo Takip Sürücü APK (Son Sürüm)
           body: |
-            Otomatik derlenen en güncel Android Sürücü Uygulaması (7/24 BLE iBeacon & Arka Plan GPS).
+            Otomatik derlenen en güncel Android Sürücü Uygulaması (Faz 6 X-API-Key, 7/24 BLE iBeacon & Arka Plan GPS).
 
             - Doğrudan indirme linki: `filo-takip.apk`
             - Commit: `${{ github.sha }}`

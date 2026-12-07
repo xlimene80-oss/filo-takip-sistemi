@@ -4,4 +4,5 @@
     <string name="title_activity_main">Filo Takip Sürücü</string>
     <string name="package_name">com.filotakip.driver</string>
     <string name="custom_url_scheme">com.filotakip.driver</string>
+    <string name="capacitor_background_geolocation_notification_channel_name">7/24 Filo Takip (GPS ve iBeacon)</string>
 </resources>
